@@ -1,4 +1,4 @@
-// sdrkit: the typed interface of the settings that every session has, version 1.6. MIT licence.
+// sdrkit: the typed interface of the settings that every session has, version 1.7. MIT licence.
 // Written from the interface description of the family. Do not edit.
 
 import SDRKitC
@@ -6,7 +6,7 @@ import SDRKitC
 /// The version of the family that this file describes.
 public enum SessionInterface {
     public static let major = 1
-    public static let minor = 6
+    public static let minor = 7
 }
 
 /// The state and the counts of a session.
@@ -504,5 +504,65 @@ public enum SessionSettings {
     }
     public static func setSessionGainByStack(_ handle: SDRKIT_HANDLE, _ value: Bool) -> Result<Void, SDRKitCode> {
         sdrkitResult(sdrkit_typed_setting_set_bool(handle, "gain_by_stack", value))
+    }
+    /// The options of the setting "listen_mode" of the stack "session".
+    public enum SessionListenMode: Int32 {
+        case off = 0
+        case probe = 1
+        case events = 2
+    }
+    /// Listen.
+    public static func sessionListenMode(_ handle: SDRKIT_HANDLE) -> Result<SessionListenMode, SDRKitCode> {
+        var v: Int32 = 0
+        let code = sdrkit_typed_setting_get_enum(handle, "listen_mode", &v)
+        return code == SDRKIT_OK ? .success(SessionListenMode(rawValue: v) ?? SessionListenMode(rawValue: 0)!) : .failure(SDRKitCode(code: code))
+    }
+    public static func setSessionListenMode(_ handle: SDRKIT_HANDLE, _ value: SessionListenMode) -> Result<Void, SDRKitCode> {
+        sdrkitResult(sdrkit_typed_setting_set_enum(handle, "listen_mode", value.rawValue))
+    }
+    /// Listen low.
+    public static func sessionListenLowHz(_ handle: SDRKIT_HANDLE) -> Result<Double, SDRKitCode> {
+        var v: Double = 0
+        let code = sdrkit_typed_setting_get_f64(handle, "listen_low_hz", &v)
+        return code == SDRKIT_OK ? .success(v) : .failure(SDRKitCode(code: code))
+    }
+    public static func setSessionListenLowHz(_ handle: SDRKIT_HANDLE, _ value: Double) -> Result<Void, SDRKitCode> {
+        sdrkitResult(sdrkit_typed_setting_set_f64(handle, "listen_low_hz", value))
+    }
+    /// Listen high.
+    public static func sessionListenHighHz(_ handle: SDRKIT_HANDLE) -> Result<Double, SDRKitCode> {
+        var v: Double = 0
+        let code = sdrkit_typed_setting_get_f64(handle, "listen_high_hz", &v)
+        return code == SDRKIT_OK ? .success(v) : .failure(SDRKitCode(code: code))
+    }
+    public static func setSessionListenHighHz(_ handle: SDRKIT_HANDLE, _ value: Double) -> Result<Void, SDRKitCode> {
+        sdrkitResult(sdrkit_typed_setting_set_f64(handle, "listen_high_hz", value))
+    }
+    /// Listen floor.
+    public static func sessionListenFloorDb(_ handle: SDRKIT_HANDLE) -> Result<Double, SDRKitCode> {
+        var v: Double = 0
+        let code = sdrkit_typed_setting_get_f64(handle, "listen_floor_db", &v)
+        return code == SDRKIT_OK ? .success(v) : .failure(SDRKitCode(code: code))
+    }
+    public static func setSessionListenFloorDb(_ handle: SDRKIT_HANDLE, _ value: Double) -> Result<Void, SDRKitCode> {
+        sdrkitResult(sdrkit_typed_setting_set_f64(handle, "listen_floor_db", value))
+    }
+    /// Note length.
+    public static func sessionListenNoteMs(_ handle: SDRKIT_HANDLE) -> Result<Double, SDRKitCode> {
+        var v: Double = 0
+        let code = sdrkit_typed_setting_get_f64(handle, "listen_note_ms", &v)
+        return code == SDRKIT_OK ? .success(v) : .failure(SDRKitCode(code: code))
+    }
+    public static func setSessionListenNoteMs(_ handle: SDRKIT_HANDLE, _ value: Double) -> Result<Void, SDRKitCode> {
+        sdrkitResult(sdrkit_typed_setting_set_f64(handle, "listen_note_ms", value))
+    }
+    /// Note decay.
+    public static func sessionListenDecayMs(_ handle: SDRKIT_HANDLE) -> Result<Double, SDRKitCode> {
+        var v: Double = 0
+        let code = sdrkit_typed_setting_get_f64(handle, "listen_decay_ms", &v)
+        return code == SDRKIT_OK ? .success(v) : .failure(SDRKitCode(code: code))
+    }
+    public static func setSessionListenDecayMs(_ handle: SDRKIT_HANDLE, _ value: Double) -> Result<Void, SDRKitCode> {
+        sdrkitResult(sdrkit_typed_setting_set_f64(handle, "listen_decay_ms", value))
     }
 }

@@ -136,10 +136,10 @@ session, except a feed, which belongs to the engine.
 
 | Stream | Direction | Contents |
 |---|---|---|
-| Audio | to the host | Decoded sound as interleaved `f32` frames, with the rate and the channel count. |
+| Audio | to the host | Decoded sound as interleaved `f32` frames, with the rate and the channel count. With the session setting `listen_mode` on `probe`, a tone for the power at the frequency where the session listens, on `events` a note for every event of the session, in place of the sound of the stack. |
 | Media | to the host | Compressed audio and video packets with codec, pts, dts and keyframe flag. The session keeps the last ten seconds. |
 | Pictures | to the host | Decoded pictures (SSTV, weather satellites, slideshows). The session keeps the last 16. |
-| Spectrum | to the host | Power spectrum frames of the input of the session, when the session setting `spectrum` is on. |
+| Spectrum | to the host | Power spectrum frames of the input of the session, when the session setting `spectrum` is on or its setting `listen_mode` is `probe`. |
 | Taps | to the host | A copy of the stream at any output port of the graph of the session. |
 | Transmit | to the host | Samples that a graph wrote to `tx.sink`, when the engine does not send them to a radio. |
 | Feed | from the host | Complex samples that the host pushes, as the input of any number of sessions. |

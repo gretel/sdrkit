@@ -5,6 +5,10 @@
 //! queued for the thread, which carries it out between two blocks. The thread writes the session's streams for the host.
 
 use crate::feed::{lock, Block, Demand, Feed};
+use crate::listen::{
+    ListenMode, Listening, Player, Tune, LISTEN_DECAY_MS, LISTEN_FLOOR_DB, LISTEN_HIGH_HZ, LISTEN_LOW_HZ,
+    LISTEN_MODE, LISTEN_NOTE_MS,
+};
 use crate::mix::{Gains, MixIn, Mixer};
 use crate::published::{Mirror, Publisher, Snapshot};
 use crate::stages::Placement;
@@ -96,6 +100,18 @@ sdrkit_core::settings! {
         Solo = SOLO,
         /// [`GAIN_BY_STACK`].
         GainByStack = GAIN_BY_STACK,
+        /// [`LISTEN_MODE`].
+        Listen = LISTEN_MODE,
+        /// [`LISTEN_LOW_HZ`].
+        ListenLow = LISTEN_LOW_HZ,
+        /// [`LISTEN_HIGH_HZ`].
+        ListenHigh = LISTEN_HIGH_HZ,
+        /// [`LISTEN_FLOOR_DB`].
+        ListenFloor = LISTEN_FLOOR_DB,
+        /// [`LISTEN_NOTE_MS`].
+        ListenNote = LISTEN_NOTE_MS,
+        /// [`LISTEN_DECAY_MS`].
+        ListenDecay = LISTEN_DECAY_MS,
     }
 }
 
@@ -562,6 +578,8 @@ pub(crate) struct Run {
     records: Vec<Recording>,
     /// The mix of the channel sessions, for the session of the bank.
     mixer: Mixer,
+    /// What the listening modes play ([`LISTEN_MODE`]).
+    player: Player,
     /// The transmit switch of the engine.
     transmit: Arc<AtomicBool>,
     /// Events of a kind that the catalog does not list.
@@ -1000,11 +1018,18 @@ pub(crate) struct Link {
     pub(crate) streams: Arc<Streams>,
     /// The volume, pan, mute and solo of the session.
     pub(crate) gains: Arc<Gains>,
+    /// The listening mode of the session ([`LISTEN_MODE`]).
+    pub(crate) listen: Arc<Listening>,
     /// The engine sends the session's transmit stream to its radio, so the host does not read it.
     pub(crate) to_radio: bool,
 }
 
 impl Link {
+    /// True while the session plays a tone in place of the sound of its stack ([`LISTEN_MODE`]).
+    pub(crate) fn listens(&self) -> bool {
+        self.listen.mode() != ListenMode::Off
+    }
+
     /// Runs `f` on the run state between two blocks of the session, after the controls that wait, and returns what it
     /// returns once the copy for the host shows its effect. The session thread is held up for `f` and that copy only.
     /// While the session thread works on a block, `f` is queued for it and the call waits for the end of that block. Else
@@ -1431,6 +1456,7 @@ impl Session {
             requests: Vec::new(),
             records: Vec::new(),
             mixer: Mixer::default(),
+            player: Player::default(),
             transmit,
             unlisted: 0,
             tx: None,
@@ -1472,6 +1498,7 @@ impl Session {
             demand: Arc::new(Demand::default()),
             feed,
             gains: Arc::clone(&streams.gains),
+            listen: Arc::default(),
             streams,
             to_radio,
         });
@@ -1824,7 +1851,8 @@ impl SessionControl {
     }
 
     fn spectrum_spec(&self) -> Option<SpectrumSpec> {
-        let on = self.values.get(&SPECTRUM);
+        let listening = self.values.get(&LISTEN_MODE) == ListenMode::Probe;
+        let on = listening || self.values.get(&SPECTRUM);
         on.then(|| SpectrumSpec {
             size: SizeRule::Bins(self.values.get(&SPECTRUM_SIZE)),
             window: self.values.get(&SPECTRUM_WINDOW),
@@ -2174,6 +2202,30 @@ impl Owner for SessionControl {
                 *lock(&self.link.demand.spec) = self.spectrum_spec();
                 self.link.feed.demand_changed();
             }
+            // The tone of the listening mode plays in place of the sound of the stack, and the mode asks for a
+            // spectrum.
+            Some(SessionSetting::Listen) => {
+                self.link.listen.set(self.values.get(&LISTEN_MODE));
+                *lock(&self.link.demand.spec) = self.spectrum_spec();
+                self.link.feed.demand_changed();
+            }
+            // The tuning of the listening modes.
+            Some(
+                SessionSetting::ListenLow
+                | SessionSetting::ListenHigh
+                | SessionSetting::ListenFloor
+                | SessionSetting::ListenNote
+                | SessionSetting::ListenDecay,
+            ) => {
+                let v = &self.values;
+                self.link.listen.set_tuning(Tune {
+                    low_hz: v.get(&LISTEN_LOW_HZ),
+                    high_hz: v.get(&LISTEN_HIGH_HZ),
+                    floor_db: v.get(&LISTEN_FLOOR_DB),
+                    note_s: v.get(&LISTEN_NOTE_MS) / 1000.0,
+                    decay_s: v.get(&LISTEN_DECAY_MS) / 1000.0,
+                });
+            }
             // The control thread reads the value at its next tick ([`crate::gain`]).
             Some(SessionSetting::GainByStack) => {}
             None => self
@@ -2317,16 +2369,30 @@ pub(crate) fn run(
             // No block: what the stage threads finished meanwhile still goes out.
             st.poll(&mut out);
         }
-        for p in out.audio_runs() {
-            link.streams
-                .write_audio_layout(p.samples, p.rate_hz, p.channels, p.layout);
+        if !link.listens() {
+            for p in out.audio_runs() {
+                link.streams
+                    .write_audio_layout(p.samples, p.rate_hz, p.channels, p.layout);
+            }
+            run.mixer.step(&link.streams);
         }
-        run.mixer.step(&link.streams);
+        let (tuned_hz, offset_hz) = (run.tuned_hz, run.offset_hz);
+        run.player.step(
+            Instant::now(),
+            &link.listen,
+            &link.demand.frame,
+            tuned_hz,
+            offset_hz,
+            &link.streams,
+        );
         pending.append(&mut out.media);
         link.streams.offer_media(&mut pending);
         run.requests.append(&mut out.requests);
         for mut e in out.events.drain(..) {
             if catalog.stamp(&mut e).is_some() {
+                if link.listen.mode() == ListenMode::Events {
+                    run.player.event(Instant::now(), e.kind());
+                }
                 events.push(e);
             } else {
                 run.unlisted += 1;
@@ -2379,9 +2445,11 @@ pub(crate) fn run(
             run.place
                 .publish_last(run.rx.as_mut(), link.dropped.load(Ordering::Relaxed));
         }
-        for p in out.audio_runs() {
-            link.streams
-                .write_audio_layout(p.samples, p.rate_hz, p.channels, p.layout);
+        if !link.listens() {
+            for p in out.audio_runs() {
+                link.streams
+                    .write_audio_layout(p.samples, p.rate_hz, p.channels, p.layout);
+            }
         }
         pending.append(&mut out.media);
         link.streams.offer_media(&mut pending);

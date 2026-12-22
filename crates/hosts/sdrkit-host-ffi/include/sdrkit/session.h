@@ -1,5 +1,5 @@
 /*
- * sdrkit: the typed interface of the settings that every session has, version 1.6. MIT licence.
+ * sdrkit: the typed interface of the settings that every session has, version 1.7. MIT licence.
  *
  * Written from the interface description of the family. Do not edit.
  *
@@ -35,7 +35,7 @@
 
 // The version of the family that this header describes.
 #define SDRKIT_SESSION_VERSION_MAJOR 1
-#define SDRKIT_SESSION_VERSION_MINOR 6
+#define SDRKIT_SESSION_VERSION_MINOR 7
 
 // The options of the setting "spectrum_size" of the stack "session".
 typedef enum sdrkit_session_spectrum_size {
@@ -72,6 +72,16 @@ typedef enum sdrkit_session_spectrum_window {
   // Rectangular
   SDRKIT_SESSION_SPECTRUM_WINDOW_RECTANGULAR = 2,
 } sdrkit_session_spectrum_window;
+
+// The options of the setting "listen_mode" of the stack "session".
+typedef enum sdrkit_session_listen_mode {
+  // Off
+  SDRKIT_SESSION_LISTEN_MODE_OFF = 0,
+  // Probe
+  SDRKIT_SESSION_LISTEN_MODE_PROBE = 1,
+  // Events
+  SDRKIT_SESSION_LISTEN_MODE_EVENTS = 2,
+} sdrkit_session_listen_mode;
 
 // The options of `state` of `sdrkit_session_fields`.
 typedef enum sdrkit_session_fields_state {
@@ -510,6 +520,57 @@ static inline int32_t sdrkit_session_get_gain_by_stack(SDRKIT_HANDLE handle, boo
 }
 static inline int32_t sdrkit_session_set_gain_by_stack(SDRKIT_HANDLE handle, bool value) {
   return sdrkit_typed_setting_set_bool(handle, "gain_by_stack", value);
+}
+
+// The setting "listen_mode" (Listen) of every session. A value of `sdrkit_session_listen_mode`. `probe` plays a tone in place of the sound of the stack: the pitch follows the power that the input spectrum of the session has at the frequency where the session listens, from `listen_low_hz` at `listen_floor_db` to `listen_high_hz` at 0 dBFS. `events` plays a short note for every event of the session: the pitch is the kind of the event, from `listen_low_hz`, `listen_note_ms` long with the decay `listen_decay_ms`. `probe` asks the input for a spectrum, also with `spectrum` off. The session's volume and mute act on what the mode plays.
+static inline int32_t sdrkit_session_get_listen_mode(SDRKIT_HANDLE handle, sdrkit_session_listen_mode *value) {
+  int32_t index = 0;
+  int32_t code = sdrkit_typed_setting_get_enum(handle, "listen_mode", &index);
+  if (code == SDRKIT_OK && value) *value = (sdrkit_session_listen_mode)index;
+  return code;
+}
+static inline int32_t sdrkit_session_set_listen_mode(SDRKIT_HANDLE handle, sdrkit_session_listen_mode value) {
+  return sdrkit_typed_setting_set_enum(handle, "listen_mode", (int32_t)value);
+}
+
+// The setting "listen_low_hz" (Listen low) of every session. A frequency in Hz. The pitch of the mode `probe` at `listen_floor_db` dBFS, and the base of the notes of the mode `events`, whose scale reaches three octaves above it.
+static inline int32_t sdrkit_session_get_listen_low_hz(SDRKIT_HANDLE handle, double *value) {
+  return sdrkit_typed_setting_get_f64(handle, "listen_low_hz", value);
+}
+static inline int32_t sdrkit_session_set_listen_low_hz(SDRKIT_HANDLE handle, double value) {
+  return sdrkit_typed_setting_set_f64(handle, "listen_low_hz", value);
+}
+
+// The setting "listen_high_hz" (Listen high) of every session. A frequency in Hz. The pitch of the mode `probe` at 0 dBFS. Between this pitch and `listen_low_hz` the pitch rises logarithmically with the power.
+static inline int32_t sdrkit_session_get_listen_high_hz(SDRKIT_HANDLE handle, double *value) {
+  return sdrkit_typed_setting_get_f64(handle, "listen_high_hz", value);
+}
+static inline int32_t sdrkit_session_set_listen_high_hz(SDRKIT_HANDLE handle, double value) {
+  return sdrkit_typed_setting_set_f64(handle, "listen_high_hz", value);
+}
+
+// The setting "listen_floor_db" (Listen floor) of every session. Unit: dBFS. The power at the frequency where the session listens at which the mode `probe` plays `listen_low_hz`: quieter power keeps that pitch.
+static inline int32_t sdrkit_session_get_listen_floor_db(SDRKIT_HANDLE handle, double *value) {
+  return sdrkit_typed_setting_get_f64(handle, "listen_floor_db", value);
+}
+static inline int32_t sdrkit_session_set_listen_floor_db(SDRKIT_HANDLE handle, double value) {
+  return sdrkit_typed_setting_set_f64(handle, "listen_floor_db", value);
+}
+
+// The setting "listen_note_ms" (Note length) of every session. Unit: ms. The length of a note that the mode `events` plays for an event.
+static inline int32_t sdrkit_session_get_listen_note_ms(SDRKIT_HANDLE handle, double *value) {
+  return sdrkit_typed_setting_get_f64(handle, "listen_note_ms", value);
+}
+static inline int32_t sdrkit_session_set_listen_note_ms(SDRKIT_HANDLE handle, double value) {
+  return sdrkit_typed_setting_set_f64(handle, "listen_note_ms", value);
+}
+
+// The setting "listen_decay_ms" (Note decay) of every session. Unit: ms. The time constant of the fall of a note that the mode `events` plays. A shorter decay is a sharper knock.
+static inline int32_t sdrkit_session_get_listen_decay_ms(SDRKIT_HANDLE handle, double *value) {
+  return sdrkit_typed_setting_get_f64(handle, "listen_decay_ms", value);
+}
+static inline int32_t sdrkit_session_set_listen_decay_ms(SDRKIT_HANDLE handle, double value) {
+  return sdrkit_typed_setting_set_f64(handle, "listen_decay_ms", value);
 }
 
 // Fills `fields` with the result fields of the snapshot of `handle`.

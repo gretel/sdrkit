@@ -156,8 +156,9 @@ fn session() -> Family {
     // The load tables are new in version 1.1 and the table of connections in 1.2: their paths are those that the shape
     // has with them and not without. The field media_lost is new in 1.3, the fields of the host audio input and the
     // transmit power of a burst in 1.4, the count of lost events and the event that tells of a loss in 1.5, the setting
-    // gain_by_stack and the field gain_note in 1.6.
-    Family::object("session", 1, 6)
+    // gain_by_stack and the field gain_note in 1.6, the setting listen_mode and the settings of the listening modes in
+    // 1.7.
+    Family::object("session", 1, 7)
         .stack(session_shape(0))
         .added_in(1, 1, |mut f| {
             f.stacks = vec![session_shape(1)];
@@ -196,6 +197,18 @@ fn session() -> Family {
             &[
                 "session.setting.gain_by_stack",
                 "shape.SessionFields.session.gain_note",
+            ],
+        )
+        .added(
+            1,
+            7,
+            &[
+                "session.setting.listen_mode",
+                "session.setting.listen_low_hz",
+                "session.setting.listen_high_hz",
+                "session.setting.listen_floor_db",
+                "session.setting.listen_note_ms",
+                "session.setting.listen_decay_ms",
             ],
         )
 }
