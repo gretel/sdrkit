@@ -16,6 +16,17 @@ pub enum UsrpError {
     /// An image file is missing or cannot be read. The text names the expected path and the `images` setting.
     #[error("{0}")]
     Image(String),
+    /// Two channels in one direction with one in the other, a combination the hardware cannot run.
+    #[error("unsupported channel combination: {rx} receive channel(s) with {tx} transmit channel(s) (valid are 1+1, 2+0, 0+2 and 2+2)")]
+    Combination {
+        /// Active receive channels.
+        rx: usize,
+        /// Active transmit channels.
+        tx: usize,
+    },
+    /// A transmit request the driver refuses for another reason.
+    #[error("{0}")]
+    Tx(String),
 }
 
 impl UsrpError {

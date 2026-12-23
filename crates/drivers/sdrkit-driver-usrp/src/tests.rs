@@ -1,17 +1,17 @@
 //! Tests without hardware: the settings schema, capabilities, layout, the receive worker on a fake board, live
 //! changes, restarts and the readings.
 
-use crate::link::{Board, Facts, RxConfig, RxRead};
+use crate::link::{Board, Facts, RxConfig, RxRead, TxFeed};
 use crate::{
-    UsrpDriver, UsrpSetting, ANTENNA, DC_REMOVAL, GAIN2, GAIN_MODE, GAIN_MODE2, IMAGES, READINGS,
-    RECEIVERS,
+    UsrpDriver, UsrpSetting, UsrpTxSetting, ANTENNA, DC_REMOVAL, GAIN2, GAIN_MODE, GAIN_MODE2,
+    IMAGES, READINGS, RECEIVERS,
 };
 use sdrkit_core::{Complex32, Owner, SettingSet, Value, Values};
 use sdrkit_driver_core::form;
 use sdrkit_driver_core::sample;
 use sdrkit_driver_core::{
     own_id, ring, DriverError, DriverKind, Link, RadioSetting, Retuned, RingReader, Source,
-    SourceDriver, StreamLayout,
+    SourceDriver, StreamLayout, Transmitter, TxLimits, TxSetting, TxState,
 };
 use sdrkit_driver_usb::{FakeUsb, Speed, UsbBus, UsbError};
 use sdrkit_graph::stream::SampleType;
@@ -70,6 +70,12 @@ enum Call {
     Bandwidth(Channel, f64),
     Port(Channel, RxPort),
     StartRx(Vec<Channel>),
+    StopRx,
+    TxFreq(Channel, f64),
+    TxGain(Channel, f64),
+    TxBandwidth(Channel, f64),
+    TxChannels(Vec<Channel>),
+    StartTx(Vec<Channel>),
 }
 
 enum Item {
@@ -137,6 +143,7 @@ impl FakeRx {
 
 struct FakeReader {
     rx: Arc<FakeRx>,
+    state: Arc<Mutex<FakeState>>,
     stopped: bool,
 }
 
@@ -176,7 +183,43 @@ impl RxRead for FakeReader {
     }
 
     fn stop(&mut self) {
-        self.stopped = true;
+        if !self.stopped {
+            self.stopped = true;
+            let mut st = lock(&self.state);
+            st.calls.push(Call::StopRx);
+            st.rx_open = false;
+        }
+    }
+}
+
+/// The transmit stream the fake board hands out; it records what the driver sends and can inject faults.
+struct FakeTx {
+    state: Arc<Mutex<FakeState>>,
+}
+
+impl TxFeed for FakeTx {
+    fn send(&mut self, iq: &[&[Complex32]]) -> Result<(), DeviceError> {
+        let mut st = lock(&self.state);
+        st.tx_sends.push(iq.iter().map(|ch| ch.to_vec()).collect());
+        if let Some(e) = st.tx_send_error.take() {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), DeviceError> {
+        let (delay, err) = {
+            let mut st = lock(&self.state);
+            st.tx_finishes += 1;
+            (st.tx_finish_delay, st.tx_finish_error.take())
+        };
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -192,6 +235,13 @@ struct FakeState {
     lo_locked: Option<bool>,
     alignment: Option<[(usize, u8); 2]>,
     ticks_per_sample: u32,
+    rx_open: bool,
+    tx_sends: Vec<Vec<Vec<Complex32>>>,
+    tx_finishes: usize,
+    tx_send_error: Option<DeviceError>,
+    tx_finish_error: Option<DeviceError>,
+    tx_finish_delay: Duration,
+    tx_start_error: Option<DeviceError>,
 }
 
 impl FakeBoard {
@@ -214,6 +264,13 @@ impl FakeBoard {
                 lo_locked: Some(true),
                 alignment: Some([(85, 0), (86, 1)]),
                 ticks_per_sample: 1,
+                rx_open: false,
+                tx_sends: Vec::new(),
+                tx_finishes: 0,
+                tx_send_error: None,
+                tx_finish_error: None,
+                tx_finish_delay: Duration::ZERO,
+                tx_start_error: None,
             })),
             rx: Arc::new(FakeRx::new()),
         }
@@ -237,6 +294,26 @@ impl FakeBoard {
 
     fn rx(&self) -> Arc<FakeRx> {
         self.rx.clone()
+    }
+
+    fn tx_sends(&self) -> Vec<Vec<Vec<Complex32>>> {
+        lock(&self.state).tx_sends.clone()
+    }
+
+    fn tx_finishes(&self) -> usize {
+        lock(&self.state).tx_finishes
+    }
+
+    fn inject_send_error(&self, e: DeviceError) {
+        lock(&self.state).tx_send_error = Some(e);
+    }
+
+    fn inject_finish_error(&self, e: DeviceError) {
+        lock(&self.state).tx_finish_error = Some(e);
+    }
+
+    fn set_finish_delay(&self, d: Duration) {
+        lock(&self.state).tx_finish_delay = d;
     }
 
     fn with_lo_locked(self, locked: Option<bool>) -> Self {
@@ -296,11 +373,47 @@ impl Board for FakeBoard {
     }
 
     fn start_rx(&self, ch: &[Channel]) -> Result<Box<dyn RxRead>, DeviceError> {
-        self.record(Call::StartRx(ch.to_vec()));
+        let mut st = lock(&self.state);
+        st.calls.push(Call::StartRx(ch.to_vec()));
+        st.rx_open = true;
+        drop(st);
         self.rx.reset_stats();
         Ok(Box::new(FakeReader {
             rx: self.rx.clone(),
+            state: self.state.clone(),
             stopped: false,
+        }))
+    }
+
+    fn set_tx_frequency(&self, ch: Channel, hz: f64) -> Result<(), DeviceError> {
+        self.record(Call::TxFreq(ch, hz));
+        Ok(())
+    }
+
+    fn set_tx_bandwidth(&self, ch: Channel, hz: f64) -> Result<(), DeviceError> {
+        self.record(Call::TxBandwidth(ch, hz));
+        Ok(())
+    }
+
+    fn set_tx_gain(&self, ch: Channel, db: f64) -> Result<(), DeviceError> {
+        self.record(Call::TxGain(ch, db));
+        Ok(())
+    }
+
+    fn set_tx_channels(&self, ch: &[Channel]) -> Result<(), DeviceError> {
+        self.record(Call::TxChannels(ch.to_vec()));
+        Ok(())
+    }
+
+    fn start_tx(&self, ch: &[Channel]) -> Result<Box<dyn TxFeed>, DeviceError> {
+        let mut st = lock(&self.state);
+        st.calls.push(Call::StartTx(ch.to_vec()));
+        if let Some(e) = st.tx_start_error.take() {
+            return Err(e);
+        }
+        drop(st);
+        Ok(Box::new(FakeTx {
+            state: self.state.clone(),
         }))
     }
 }
@@ -433,7 +546,14 @@ fn capabilities_follow_the_open_board_and_layout_follows_the_receivers() {
     assert_eq!(caps.gain_db, Some((0.0, MAX_GAIN_DB, 1.0)));
     assert_eq!(caps.bandwidth_hz, Some((MIN_BW_HZ, MAX_BW_HZ)));
     assert!(caps.has_agc && !caps.has_bias_tee && caps.realtime);
-    assert!(caps.transmit.is_none());
+    let tx = caps.transmit.clone().expect("transmit limits");
+    assert_eq!(tx.min_freq_hz, MIN_FREQ_HZ);
+    assert_eq!(tx.max_freq_hz, MAX_FREQ_HZ);
+    assert_eq!(tx.rates.min_hz, MIN_RATE_HZ);
+    assert_eq!(tx.rates.max_hz, MAX_RATE_2CH_HZ);
+    assert_eq!(tx.power_db, (-89.75, 0.0, 0.25));
+    assert!(tx.full_output_dbm.is_empty());
+    assert_eq!(caps.transmit.unwrap().rates.max_hz, MAX_RATE_2CH_HZ);
     assert_eq!(radio.sample_type(), SampleType::Cs16);
     assert_eq!(radio.layout(), StreamLayout::Single);
     radio.stop();
@@ -796,7 +916,7 @@ fn poll_publishes_device_facts_and_counters_and_state() {
         f.get(&sdrkit_driver_core::STATE)
     );
     // A missing lock report leaves the reading empty rather than failing.
-    assert!(radio.capabilities().transmit.is_none());
+    assert!(radio.capabilities().transmit.is_some());
     radio.stop();
 }
 
@@ -1046,4 +1166,730 @@ fn both_separate_rings_remove_dc_by_default() {
         assert!(x.norm() < 1e-3, "{x}");
     }
     src.stop();
+}
+
+// ---- Transmitter ----
+
+fn tx_values(src: &dyn Source, set: &[(&str, Value)]) -> Values {
+    let schema = src.tx_schema().expect("transmit schema");
+    let mut v = Values::defaults(&schema);
+    for (k, x) in set {
+        v.set(schema.id(k).unwrap(), x).unwrap();
+    }
+    v
+}
+
+fn wide_tx_limits() -> TxLimits {
+    TxLimits {
+        min_freq_hz: 0.0,
+        max_freq_hz: 0.0,
+        rates: sdrkit_driver_core::RateLimits::default(),
+        bandwidth_hz: Some((0.0, 1e9)),
+        power_db: (-200.0, 0.0, 0.25),
+        start_power_db: None,
+        common_rates_hz: Vec::new(),
+        full_output_dbm: Vec::new(),
+    }
+}
+
+fn raw_tx_values(set: &[(&str, Value)]) -> Values {
+    let schema = sdrkit_driver_core::tx_schema(UsrpTxSetting::SETTINGS, &wide_tx_limits());
+    let mut v = Values::defaults(&schema);
+    if !set.iter().any(|(k, _)| *k == "tx_power") {
+        v.set(schema.id("tx_power").unwrap(), &Value::F64(-89.75)).unwrap();
+    }
+    for (k, x) in set {
+        v.set(schema.id(k).unwrap(), x).unwrap();
+    }
+    v
+}
+
+fn open_tx(board: FakeBoard, bus: FakeUsb, rx_set: &[(&str, Value)], tx_set: &[(&str, Value)]) -> (Box<dyn Source>, Box<dyn Transmitter>) {
+    let v = values(rx_set);
+    let mut src = open_source(bus, board, &v);
+    let tv = tx_values(src.as_ref(), tx_set);
+    let tx = src.transmitter(&tv).unwrap();
+    (src, tx)
+}
+
+fn empty_results() -> sdrkit_core::Results {
+    sdrkit_core::Results::new(Arc::new(sdrkit_core::ResultsDecl::new()))
+}
+
+#[test]
+fn tx_schema_and_limits_follow_the_board() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let v = values(&[("rate", Value::Hz(1e6))]);
+    let src = open_source(bus, board, &v);
+    let s = src.tx_schema().expect("transmit schema");
+    for key in [
+        "tx_frequency", "tx_rate", "tx_bandwidth", "tx_power", "tx_antenna", "tx_gain_mode", "tx_gain2",
+    ] {
+        assert!(s.id(key).is_ok(), "missing tx setting {key}");
+    }
+    let d = |key: &str| s.setting(s.id(key).unwrap()).unwrap().clone();
+    let choices = |key: &str| -> Vec<String> {
+        d(key).field.choices.iter().map(|c| c.key.to_string()).collect()
+    };
+    let fr = d("tx_frequency").range.unwrap();
+    assert_eq!((fr.min, fr.max), (MIN_FREQ_HZ, MAX_FREQ_HZ));
+    let rr = d("tx_rate").range.unwrap();
+    assert_eq!((rr.min, rr.max), (MIN_RATE_HZ, MAX_RATE_2CH_HZ));
+    let pr = d("tx_power").range.unwrap();
+    assert_eq!((pr.min, pr.max, pr.step), (-89.75, 0.0, 0.25));
+    assert_eq!(d("tx_power").default, Value::F64(-89.75));
+    let br = d("tx_bandwidth").range.unwrap();
+    assert_eq!((br.min, br.max), (MIN_BW_HZ, MAX_BW_HZ));
+    assert_eq!(choices("tx_antenna"), ["tx_rx", "rx2"]);
+    assert_eq!(d("tx_antenna").default, Value::Choice(0));
+    assert_eq!(choices("tx_gain_mode"), ["manual", "slow_attack"]);
+    assert_eq!(d("tx_gain_mode").default, Value::Choice(0));
+    assert_eq!(d("tx_gain2").default, Value::F64(-1.0));
+    let g2 = d("tx_gain2").range.unwrap();
+    assert_eq!((g2.min, g2.max, g2.step), (0.0, 89.75, 0.25));
+
+    // A one-channel board has only channel A, so its transmit rate reaches the one-channel maximum.
+    let board = FakeBoard::b200();
+    let bus = fake_bus(Product::B200, "BADC10E");
+    let src = open_source(bus, board, &values(&[]));
+    let s = src.tx_schema().unwrap();
+    let r = s.setting(s.id("tx_rate").unwrap()).unwrap().range.unwrap();
+    assert_eq!(r.max, MAX_RATE_1CH_HZ);
+    assert_eq!(src.capabilities().transmit.as_ref().unwrap().rates.max_hz, MAX_RATE_1CH_HZ);
+}
+
+#[test]
+fn tx_power_maps_to_the_adh9361_transmit_gain() {
+    use crate::tx::tx_gain_for_power;
+    assert_eq!(tx_gain_for_power(0.0), 89.75);
+    assert_eq!(tx_gain_for_power(-10.0), 79.75);
+    assert_eq!(tx_gain_for_power(-89.75), 0.0);
+    assert_eq!(tx_gain_for_power(-100.0), 0.0);
+    assert_eq!(tx_gain_for_power(5.0), 89.75);
+    // Rounded to the 0.25 dB step of the attenuator.
+    assert_eq!(tx_gain_for_power(-10.12), 79.75);
+    assert_eq!(tx_gain_for_power(-10.13), 79.5);
+}
+
+#[test]
+fn tx_config_defaults_ranges_and_following_rate() {
+    use crate::tx::{TxConfig, TxGainMode};
+    let limits = crate::tx::tx_limits(2);
+    let cfg = TxConfig::from_values(&raw_tx_values(&[]), &limits, 5e6).unwrap();
+    assert_eq!(cfg.freq, 100e6);
+    assert_eq!(cfg.rate, 5e6, "tx_rate 0 follows the receive rate");
+    assert_eq!(cfg.bandwidth, 5e6);
+    assert_eq!(cfg.gain, 0.0);
+    assert_eq!(cfg.gain2, 0.0);
+    assert_eq!(cfg.antenna, RxPort::TxRx);
+    assert_eq!(cfg.gain_mode, TxGainMode::Manual);
+
+    let v = raw_tx_values(&[
+        ("tx_frequency", Value::Hz(2.45e9)),
+        ("tx_rate", Value::Hz(0.0)),
+        ("tx_power", Value::F64(-10.0)),
+        ("tx_gain2", Value::F64(30.25)),
+        ("tx_bandwidth", Value::Hz(0.0)),
+        ("tx_antenna", Value::Choice(1)),
+        ("tx_gain_mode", Value::Choice(1)),
+    ]);
+    let cfg = TxConfig::from_values(&v, &limits, 5e6).unwrap();
+    assert_eq!(cfg.freq, 2.45e9);
+    assert_eq!(cfg.rate, 5e6);
+    assert_eq!(cfg.bandwidth, 5e6);
+    assert_eq!(cfg.gain, 79.75);
+    assert_eq!(cfg.gain2, 30.25);
+    assert_eq!(cfg.antenna, RxPort::Rx2);
+    assert_eq!(cfg.gain_mode, TxGainMode::SlowAttack);
+
+    // tx_gain2 -1 follows the gain derived from tx_power.
+    let v = raw_tx_values(&[("tx_power", Value::F64(-20.0)), ("tx_bandwidth", Value::Hz(2e6))]);
+    let cfg = TxConfig::from_values(&v, &limits, 1e6).unwrap();
+    assert_eq!(cfg.gain, 69.75);
+    assert_eq!(cfg.gain2, 69.75);
+    assert_eq!(cfg.bandwidth, 2e6);
+
+    // A nonzero tx_rate equal to the board rate is accepted; a different one is refused.
+    let v = raw_tx_values(&[("tx_rate", Value::Hz(5e6))]);
+    assert_eq!(TxConfig::from_values(&v, &limits, 5e6).unwrap().rate, 5e6);
+    let v = raw_tx_values(&[("tx_rate", Value::Hz(2e6))]);
+    assert!(matches!(
+        TxConfig::from_values(&v, &limits, 5e6),
+        Err(DriverError::Refused { id }) if id == TxSetting::Rate.id()
+    ));
+    let v = raw_tx_values(&[("tx_rate", Value::Hz(40e6))]);
+    assert!(matches!(
+        TxConfig::from_values(&v, &limits, 40e6),
+        Err(DriverError::Refused { id }) if id == TxSetting::Rate.id()
+    ));
+    let one = crate::tx::tx_limits(1);
+    assert_eq!(TxConfig::from_values(&v, &one, 40e6).unwrap().rate, 40e6);
+
+    // Out-of-range frequency, power and filter width are refused.
+    let v = raw_tx_values(&[("tx_frequency", Value::Hz(60e6))]);
+    assert!(matches!(
+        TxConfig::from_values(&v, &limits, 1e6),
+        Err(DriverError::Refused { id }) if id == TxSetting::Frequency.id()
+    ));
+    let v = raw_tx_values(&[("tx_power", Value::F64(-100.0))]);
+    assert!(matches!(
+        TxConfig::from_values(&v, &limits, 1e6),
+        Err(DriverError::Refused { id }) if id == TxSetting::Power.id()
+    ));
+    let v = raw_tx_values(&[("tx_bandwidth", Value::Hz(100e3))]);
+    assert!(matches!(
+        TxConfig::from_values(&v, &limits, 1e6),
+        Err(DriverError::Refused { id }) if id == TxSetting::Bandwidth.id()
+    ));
+}
+
+#[test]
+fn channel_combination_checks_follow_the_crate() {
+    use crate::tx::{check_combination, tx_channels};
+    assert!(check_combination(1, 2).is_err());
+    assert!(check_combination(2, 1).is_err());
+    let e = check_combination(1, 2).unwrap_err();
+    assert!(e.to_string().contains("unsupported channel combination"), "{e}");
+    for (rx, tx) in [(0, 1), (1, 0), (1, 1), (2, 0), (0, 2), (2, 2)] {
+        assert!(check_combination(rx, tx).is_ok(), "{rx}+{tx}");
+    }
+    assert_eq!(tx_channels(2), vec![Channel::A, Channel::B]);
+    assert_eq!(tx_channels(1), vec![Channel::A]);
+}
+
+#[test]
+fn transmitter_arms_pushes_flushes_disarms_and_refuses_off_air() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6)), ("centre_hz", Value::Hz(100e6))],
+        &[
+            ("tx_frequency", Value::Hz(915e6)),
+            ("tx_power", Value::F64(-10.0)),
+            ("tx_gain2", Value::F64(30.0)),
+            ("tx_gain_mode", Value::Choice(1)),
+        ],
+    );
+    let caps = tx.capabilities().clone();
+    assert_eq!(caps.outputs, vec!["A".to_string()]);
+    assert!(caps.cyclic);
+    assert!(!caps.full_duplex);
+    assert!(caps.name.contains("B210"), "{}", caps.name);
+    assert_eq!(tx.state(), TxState::Disarmed);
+    assert_eq!(tx.start_latency(), Duration::from_secs_f64(usrp_b2xx::device::TX_START_LEAD));
+    assert!(tx.start_latency() >= Duration::from_secs_f64(usrp_b2xx::device::MIN_COMMAND_LEAD));
+    let sample = vec![Complex32::new(0.25, -0.25); 100];
+    assert!(matches!(
+        tx.push(&sample, Duration::ZERO),
+        Err(DriverError::NotNow { state: sdrkit_driver_core::Doing::Disarmed })
+    ));
+    assert!(matches!(
+        tx.flush(),
+        Err(DriverError::NotNow { state: sdrkit_driver_core::Doing::Disarmed })
+    ));
+    assert!(tx.play_cyclic(&sample).is_err());
+    assert!(src.transmitter(&tx_values(src.as_ref(), &[])).is_err());
+
+    let before_arm = board.calls().len();
+    tx.arm().unwrap();
+    assert_eq!(tx.state(), TxState::Armed);
+    assert!(tx.stats().transmitting_since.is_some());
+    let new_calls = &board.calls()[before_arm..];
+    assert!(new_calls.contains(&Call::TxFreq(Channel::A, 915e6)), "{new_calls:?}");
+    assert!(new_calls.contains(&Call::TxBandwidth(Channel::A, 1e6)), "{new_calls:?}");
+    assert!(new_calls.contains(&Call::TxGain(Channel::A, 79.75)), "{new_calls:?}");
+    assert!(new_calls.contains(&Call::TxGain(Channel::B, 30.0)), "{new_calls:?}");
+    assert!(new_calls.contains(&Call::Port(Channel::A, RxPort::TxRx)), "{new_calls:?}");
+    assert!(new_calls.contains(&Call::StartTx(vec![Channel::A, Channel::B])), "{new_calls:?}");
+    // tx_gain_mode slow_attack leaves the AD9361 receive gain mode untouched.
+    assert!(!new_calls.iter().any(|c| matches!(c, Call::Mode(_, _))), "{new_calls:?}");
+    assert_eq!(tx.push(&sample, Duration::from_secs(1)).unwrap(), 100);
+    tx.flush().unwrap();
+    assert!(tx.drain(Duration::from_secs(2)));
+    let s = tx.stats();
+    assert_eq!(s.sent, 100);
+    assert_eq!(s.buffers, 1);
+    assert_eq!(s.queued, 0);
+    assert_eq!(s.padded, 0);
+    assert_eq!(s.underruns, 0);
+    assert_eq!(s.underrun_samples, 0);
+    assert!(s.transmitting_since.is_some());
+    assert_eq!(board.tx_finishes(), 1);
+    let sends = board.tx_sends();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].len(), 2);
+    assert_eq!(sends[0][0], sample, "channel A carries the pushed samples");
+    assert_eq!(sends[0][1], vec![Complex32::default(); 100], "channel B is zero-filled");
+
+    let before_disarm = board.calls().len();
+    tx.disarm();
+    assert_eq!(tx.state(), TxState::Disarmed);
+    assert!(board.calls()[before_disarm..].contains(&Call::TxChannels(vec![])));
+    assert!(tx.stats().transmitting_since.is_none());
+    assert!(tx.push(&sample, Duration::ZERO).is_err());
+    tx.close();
+    assert_eq!(tx.state(), TxState::Closed);
+    assert!(tx.arm().is_err());
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn two_bursts_in_one_arm_open_a_new_stream_each_time() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    tx.arm().unwrap();
+    for n in [10usize, 20] {
+        let iq = vec![Complex32::new(0.5, -0.5); n];
+        assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), n);
+        tx.flush().unwrap();
+        assert!(tx.drain(Duration::from_secs(2)));
+    }
+    assert_eq!(tx.stats().sent, 30);
+    assert_eq!(board.tx_finishes(), 2);
+    let starts = board
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, Call::StartTx(_)))
+        .count();
+    assert_eq!(starts, 2);
+    tx.disarm();
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn bursts_are_timed_with_eob_and_zero_filled_b() {
+    use usrp_b2xx::stream::{build_tx_burst, set_packet_time, PacketHeader, F32_TO_SC16, SID_TX0, SID_TX1};
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (_src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6)), ("tx_power", Value::F64(-10.0))],
+    );
+    let samples: Vec<Complex32> = (0..5000)
+        .map(|k| Complex32::new(((k % 97) as f32 - 48.0) / 64.0, -((k % 53) as f32 - 26.0) / 64.0))
+        .collect();
+    tx.arm().unwrap();
+    assert_eq!(tx.push(&samples, Duration::from_secs(1)).unwrap(), samples.len());
+    tx.flush().unwrap();
+    assert!(tx.drain(Duration::from_secs(2)));
+    tx.disarm();
+
+    let sends = board.tx_sends();
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for send in &sends {
+        assert_eq!(send.len(), 2, "A and B on every send");
+        assert_eq!(send[0].len(), send[1].len(), "equal lengths");
+        assert!(send[1].iter().all(|s| *s == Complex32::default()), "B is zero");
+        a.extend_from_slice(&send[0]);
+        b.extend_from_slice(&send[1]);
+    }
+    assert_eq!(a, samples);
+    assert_eq!(b, vec![Complex32::default(); samples.len()]);
+
+    // The crate's packet builder over the burst: first packet carries the timed start, only the last has EOB.
+    let start = 0x0000_0002_0000_0010u64;
+    let mut seq_a = 0u16;
+    let mut pa = build_tx_burst(SID_TX0, &mut seq_a, &a, F32_TO_SC16, Some(0), Vec::new);
+    assert!(set_packet_time(&mut pa[0], start));
+    let mut seq_b = 0u16;
+    let pb = build_tx_burst(SID_TX1, &mut seq_b, &b, F32_TO_SC16, Some(start), Vec::new);
+    assert_eq!(pa.len(), pb.len());
+    assert!(pa.len() > 1, "a long burst spans packets");
+    let mut total_a = 0usize;
+    let mut total_b = 0usize;
+    for (i, packet) in pa.iter().enumerate() {
+        let (h, payload) = PacketHeader::parse(packet).unwrap();
+        assert_eq!(h.sid, SID_TX0);
+        assert_eq!(h.timestamp, if i == 0 { Some(start) } else { None });
+        assert_eq!(h.eob, i + 1 == pa.len());
+        assert_ne!(packet.len() % 512, 0);
+        total_a += payload.len() / 4;
+    }
+    for (i, packet) in pb.iter().enumerate() {
+        let (h, payload) = PacketHeader::parse(packet).unwrap();
+        assert_eq!(h.sid, SID_TX1);
+        assert_eq!(h.timestamp, if i == 0 { Some(start) } else { None });
+        assert_eq!(h.eob, i + 1 == pb.len());
+        assert!(payload.iter().all(|x| *x == 0), "B payload is zero");
+        total_b += payload.len() / 4;
+    }
+    assert_eq!(total_a, samples.len());
+    assert_eq!(total_b, samples.len());
+}
+
+#[test]
+fn one_channel_board_opens_transmit_on_channel_a_only() {
+    let board = FakeBoard::b200();
+    let bus = fake_bus(Product::B200, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6)), ("tx_power", Value::F64(-10.0))],
+    );
+    assert!(!tx.capabilities().full_duplex);
+    tx.arm().unwrap();
+    let calls = board.calls();
+    assert!(calls.contains(&Call::StartTx(vec![Channel::A])));
+    assert!(!calls.iter().any(|c| matches!(c, Call::TxGain(Channel::B, _))), "{calls:?}");
+    let iq = vec![Complex32::new(0.5, -0.25); 8];
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    tx.flush().unwrap();
+    assert!(tx.drain(Duration::from_secs(2)));
+    let sends = board.tx_sends();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].len(), 1);
+    assert_eq!(sends[0][0], iq);
+    tx.disarm();
+    assert!(board.calls().contains(&Call::TxChannels(vec![])));
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn half_duplex_pauses_receive_and_resumes_after_disarm() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let v = values(&[("rate", Value::Hz(1e6))]);
+    let mut src = open_source(bus, board.clone(), &v);
+    let (w, _r) = ring(1 << 20, SampleType::Cs16);
+    src.start(w).unwrap();
+    wait_for("receive stream open", || lock(&board.state).rx_open);
+    let tv = tx_values(src.as_ref(), &[("tx_frequency", Value::Hz(915e6))]);
+    let mut tx = src.transmitter(&tv).unwrap();
+    assert!(!tx.capabilities().full_duplex);
+    tx.arm().unwrap();
+    let calls = board.calls();
+    let stop_at = calls.iter().rposition(|c| *c == Call::StopRx).expect("RX stopped for TX");
+    let start_at = calls
+        .iter()
+        .rposition(|c| matches!(c, Call::StartTx(_)))
+        .expect("TX started");
+    assert!(stop_at < start_at, "receive pauses before the transmit stream starts: {calls:?}");
+    assert!(!lock(&board.state).rx_open);
+    let iq = vec![Complex32::new(0.25, 0.25); 16];
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 16);
+    tx.flush().unwrap();
+    assert!(tx.drain(Duration::from_secs(2)));
+    let rx_starts = calls.iter().filter(|c| matches!(c, Call::StartRx(_))).count();
+    tx.disarm();
+    wait_for("receive resumed after transmit", || {
+        board.calls().iter().filter(|c| matches!(c, Call::StartRx(_))).count() > rx_starts
+    });
+    assert!(lock(&board.state).rx_open);
+    let calls = board.calls();
+    let disable_at = calls
+        .iter()
+        .rposition(|c| *c == Call::TxChannels(vec![]))
+        .expect("TX chains disabled");
+    let resume_at = calls
+        .iter()
+        .rposition(|c| matches!(c, Call::StartRx(_)))
+        .expect("RX started again");
+    assert!(disable_at < resume_at, "transmit chains disable before receive resumes: {calls:?}");
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn full_duplex_two_receivers_keeps_receive_running() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let v = values(&[
+        ("receivers", Value::Choice(1)),
+        ("rate", Value::Hz(1e6)),
+    ]);
+    let mut src = open_source(bus, board.clone(), &v);
+    let (w1, _r1) = ring(1 << 20, SampleType::Cs16);
+    let (w2, _r2) = ring(1 << 20, SampleType::Cs16);
+    src.start_streams(vec![w1, w2]).unwrap();
+    wait_for("receive stream open", || lock(&board.state).rx_open);
+    let tv = tx_values(src.as_ref(), &[("tx_frequency", Value::Hz(915e6))]);
+    let mut tx = src.transmitter(&tv).unwrap();
+    assert!(tx.capabilities().full_duplex);
+    let stops_before = board.calls().iter().filter(|c| **c == Call::StopRx).count();
+    let starts_before = board
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, Call::StartRx(_)))
+        .count();
+    tx.arm().unwrap();
+    assert!(board.calls().contains(&Call::StartTx(vec![Channel::A, Channel::B])));
+    assert_eq!(
+        board.calls().iter().filter(|c| **c == Call::StopRx).count(),
+        stops_before,
+        "full duplex leaves RX running"
+    );
+    assert!(lock(&board.state).rx_open);
+    let iq = vec![Complex32::new(0.25, -0.25); 16];
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 16);
+    tx.flush().unwrap();
+    assert!(tx.drain(Duration::from_secs(2)));
+    tx.disarm();
+    assert_eq!(
+        board.calls().iter().filter(|c| matches!(c, Call::StartRx(_))).count(),
+        starts_before,
+        "no resume needed in full duplex"
+    );
+    assert!(board.calls().contains(&Call::TxChannels(vec![])));
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn underflow_and_late_are_counted_and_reported() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    board.inject_send_error(DeviceError::Underflow);
+    tx.arm().unwrap();
+    let iq = vec![Complex32::new(0.25, 0.25); 8];
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    tx.flush().unwrap();
+    assert!(tx.drain(Duration::from_secs(2)));
+    let s = tx.stats();
+    assert_eq!(s.underruns, 1);
+    assert_eq!(s.underrun_samples, 0);
+    let mut res = empty_results();
+    tx.poll(&mut res);
+    assert!(res.status().summary.to_lowercase().contains("underflow"), "{:?}", res.status());
+    let desc = UsrpDriver::new(Arc::new(sdrkit_driver_usb::NoUsb)).descriptor();
+    let mut src_res = sdrkit_core::Results::new(desc.decl().results().clone());
+    src.poll(&mut src_res);
+    assert!(src_res.status().summary.to_lowercase().contains("underflow"), "{:?}", src_res.status());
+    let loss = src.loss().unwrap();
+    assert!(loss.radio_events >= 1, "{loss:?}");
+    assert_eq!(loss.radio_lost, 0);
+    tx.disarm();
+    drop(tx);
+    src.stop();
+
+    // A late burst: finish reports Error::Late; drain does not report completion and poll shows it.
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    board.inject_finish_error(DeviceError::Late);
+    tx.arm().unwrap();
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    tx.flush().unwrap();
+    assert!(!tx.drain(Duration::from_secs(1)));
+    assert_eq!(tx.stats().underruns, 0);
+    let mut res = empty_results();
+    tx.poll(&mut res);
+    assert!(res.status().summary.to_lowercase().contains("late"), "{:?}", res.status());
+    let loss = src.loss().unwrap();
+    assert!(loss.radio_events >= 1, "{loss:?}");
+    assert_eq!(loss.radio_lost, 0);
+    tx.disarm();
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn drain_waits_for_the_burst_report_within_its_wait() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    board.set_finish_delay(Duration::from_millis(80));
+    tx.arm().unwrap();
+    assert_eq!(tx.push(&[Complex32::default(); 4], Duration::from_secs(1)).unwrap(), 4);
+    tx.flush().unwrap();
+    assert!(!tx.drain(Duration::from_millis(10)), "report not ready yet");
+    assert_eq!(tx.state(), TxState::Armed);
+    assert!(tx.drain(Duration::from_secs(2)), "report arrives");
+    assert_eq!(tx.stats().sent, 4);
+    tx.disarm();
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn cyclic_repeats_the_buffer_with_zero_filled_until_disarm() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    assert!(matches!(
+        tx.play_cyclic(&[Complex32::default(); 4]),
+        Err(DriverError::NotNow { state: sdrkit_driver_core::Doing::Disarmed })
+    ));
+    tx.arm().unwrap();
+    let iq: Vec<Complex32> = (0..16)
+        .map(|k| Complex32::new(k as f32 / 16.0, -(k as f32) / 16.0))
+        .collect();
+    tx.play_cyclic(&iq).unwrap();
+    assert_eq!(tx.state(), TxState::Cyclic);
+    assert!(tx.push(&iq, Duration::from_millis(10)).is_err());
+    assert!(tx.play_cyclic(&[]).is_err());
+    wait_for("cyclic repetition", || tx.stats().sent >= 48);
+    let s = tx.stats();
+    assert!(s.buffers >= 3, "{s:?}");
+    assert_eq!(s.queued, 0);
+    let sends = board.tx_sends();
+    assert!(sends.len() >= 3);
+    for send in sends.iter().take(10) {
+        assert_eq!(send.len(), 2, "A and B");
+        assert_eq!(send[0], iq, "channel A repeats the buffer");
+        assert_eq!(send[1], vec![Complex32::default(); iq.len()], "B is zero");
+    }
+    tx.disarm();
+    assert_eq!(tx.state(), TxState::Disarmed);
+    assert!(board.calls().contains(&Call::TxChannels(vec![])));
+    assert!(board.tx_finishes() >= 2, "initial stream and cyclic stream ended with EOB");
+    assert!(tx.play_cyclic(&iq).is_err());
+    tx.close();
+    assert_eq!(tx.state(), TxState::Closed);
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn live_configure_applies_changes_without_touching_rx_gain_mode() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let v = values(&[
+        ("rate", Value::Hz(1e6)),
+        ("gainmode", Value::Choice(1)),
+    ]);
+    let mut src = open_source(bus, board.clone(), &v);
+    let before_tx = board.calls().len();
+    let tv = tx_values(
+        src.as_ref(),
+        &[
+            ("tx_frequency", Value::Hz(915e6)),
+            ("tx_power", Value::F64(-10.0)),
+            ("tx_bandwidth", Value::Hz(2e6)),
+            ("tx_gain2", Value::F64(20.0)),
+            ("tx_antenna", Value::Choice(0)),
+            ("tx_gain_mode", Value::Choice(1)),
+        ],
+    );
+    let mut tx = src.transmitter(&tv).unwrap();
+    assert_eq!(board.calls().len(), before_tx, "configure while disarmed stays muted");
+    tx.arm().unwrap();
+    let calls = board.calls();
+    assert!(calls[before_tx..].contains(&Call::TxFreq(Channel::A, 915e6)));
+    assert!(calls[before_tx..].contains(&Call::TxGain(Channel::A, 79.75)));
+    assert!(calls[before_tx..].contains(&Call::TxGain(Channel::B, 20.0)));
+    assert!(!calls[before_tx..].iter().any(|c| matches!(c, Call::Mode(_, _))), "{calls:?}");
+
+    let before_live = board.calls().len();
+    let tv2 = tx_values(
+        src.as_ref(),
+        &[
+            ("tx_frequency", Value::Hz(2.45e9)),
+            ("tx_power", Value::F64(-20.0)),
+            ("tx_bandwidth", Value::Hz(5e6)),
+            ("tx_gain2", Value::F64(40.0)),
+            ("tx_antenna", Value::Choice(1)),
+            ("tx_gain_mode", Value::Choice(1)),
+        ],
+    );
+    tx.configure(&tv2).unwrap();
+    let new_calls = &board.calls()[before_live..];
+    assert!(new_calls.contains(&Call::TxFreq(Channel::A, 2.45e9)), "{new_calls:?}");
+    assert!(new_calls.contains(&Call::TxGain(Channel::A, 69.75)), "{new_calls:?}");
+    assert!(new_calls.contains(&Call::TxGain(Channel::B, 40.0)), "{new_calls:?}");
+    assert!(new_calls.contains(&Call::TxBandwidth(Channel::A, 5e6)), "{new_calls:?}");
+    assert!(new_calls.contains(&Call::Port(Channel::A, RxPort::Rx2)), "{new_calls:?}");
+    assert!(!new_calls.iter().any(|c| matches!(c, Call::Mode(_, _) | Call::Rate(_))), "{new_calls:?}");
+
+    // A different tx_rate is refused: the board has one shared sample rate.
+    let tv_rate = tx_values(
+        src.as_ref(),
+        &[
+            ("tx_frequency", Value::Hz(2.45e9)),
+            ("tx_rate", Value::Hz(2e6)),
+        ],
+    );
+    assert!(matches!(
+        tx.configure(&tv_rate),
+        Err(DriverError::Refused { id }) if id == TxSetting::Rate.id()
+    ));
+    tx.disarm();
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn a_late_send_fails_the_burst_and_the_next_burst_starts_fresh() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    board.inject_send_error(DeviceError::Late);
+    tx.arm().unwrap();
+    let iq = vec![Complex32::new(0.25, 0.25); 8];
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    tx.flush().unwrap();
+    assert!(!tx.drain(Duration::from_secs(1)), "a late start is not a completed burst");
+    assert_eq!(tx.stats().sent, 0);
+    let mut res = empty_results();
+    tx.poll(&mut res);
+    assert!(res.status().summary.to_lowercase().contains("late"), "{:?}", res.status());
+    assert!(src.loss().unwrap().radio_events >= 1);
+
+    // The next burst opens a new stream and completes.
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    tx.flush().unwrap();
+    assert!(tx.drain(Duration::from_secs(2)));
+    assert_eq!(tx.stats().sent, 8);
+    tx.disarm();
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn stopping_the_source_closes_the_transmitter() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    tx.arm().unwrap();
+    src.stop();
+    wait_for("transmitter closed by source stop", || tx.state() == TxState::Closed);
+    assert!(tx.arm().is_err());
+    assert!(tx.push(&[Complex32::default(); 1], Duration::ZERO).is_err());
+    drop(tx);
 }

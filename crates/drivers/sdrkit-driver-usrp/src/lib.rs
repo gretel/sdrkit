@@ -1,7 +1,9 @@
 //! The USRP B2xx driver: Ettus B200, B210, B200mini, B205mini, B206mini and NI USRP-2900/2901 over USB.
 //!
 //! It receives one or two coherent channels as signed 16-bit I/Q, up to 61.44 MS/s on one channel and 30.72 MS/s on
-//! two, with live tuning, gain, bandwidth and gain-mode changes. The AD9361 transceiver, FPGA and FX3 firmware upload
+//! two, with live tuning, gain, bandwidth and gain-mode changes. It transmits one output on channel A (channel B is
+//! zero-filled on two-channel boards) as timed bursts with end-of-burst acknowledgement; with two receivers selected
+//! the board is full duplex, with one receiver it is half duplex. The AD9361 transceiver, FPGA and FX3 firmware upload
 //! are driven in process by the vendored `usrp_b2xx` crate over the shared USB transport.
 //!
 //! Addresses: `usrp:` (the first board or FX3 bootloader), `usrp:<serial>`, `usrp:#<n>` (the n-th board or bootloader
@@ -16,11 +18,13 @@ mod error;
 mod images;
 mod link;
 mod select;
+mod tx;
 #[cfg(test)]
 mod tests;
 
 pub use error::UsrpError;
 pub use select::{is_bootloader, is_usrp, Selector};
+pub use tx::{TxAntenna, TxGainMode, UsrpTxSetting, TX_ANTENNA, TX_GAIN2, TX_GAIN_MODE};
 
 use crate::error::device_error;
 use crate::link::{
@@ -32,11 +36,13 @@ use sdrkit_core::settings::Setting;
 use sdrkit_core::{CommandId, Declare, Field, Published, Record, Results, SettingSet, Values};
 use sdrkit_driver_core::runner::{Notices, Opener, RunnerConfig, RunnerHooks, StreamRunner};
 use sdrkit_driver_core::{
-    AddressPart, Capabilities, DriverDescriptor, DriverError, Link, LossReport, Opens, Polled,
+    AddressPart, Capabilities, Doing, DriverDescriptor, DriverError, Link, LossReport, Opens, Polled,
     Retuned, RingWriter, Source, SourceDriver, Started, StreamFormat, StreamLayout, Syntax,
+    Transmitter,
 };
 use sdrkit_driver_usb::{UsbBus, UsbDeviceInfo};
 use sdrkit_graph::stream::{Kind, SampleType};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The driver key of the USRP B2xx family.
@@ -424,6 +430,7 @@ impl SourceDriver for UsrpDriver {
             runner,
             layout,
             shared,
+            tx: None,
         }))
     }
 
@@ -524,6 +531,10 @@ impl RunnerHooks for UsrpHooks {
             true
         }
     }
+
+    fn extra_loss(&self) -> (u64, u64) {
+        (0, self.shared.tx_faults.load(Ordering::Relaxed))
+    }
 }
 
 /// An open USRP: the runner of its receive side and the second ring when the layout is `Separate(2)`.
@@ -531,6 +542,7 @@ struct UsrpSource {
     runner: StreamRunner<UsrpRadio>,
     layout: StreamLayout,
     shared: Arc<RadioShared>,
+    tx: Option<Arc<tx::TxShared>>,
 }
 
 impl Source for UsrpSource {
@@ -589,6 +601,9 @@ impl Source for UsrpSource {
     }
 
     fn stop(&mut self) {
+        if let Some(t) = self.tx.take() {
+            t.close();
+        }
         self.runner.stop();
         lock(&self.shared.aux).take();
         lock(&self.shared.aux_stats).take();
@@ -603,7 +618,11 @@ impl Source for UsrpSource {
     }
 
     fn poll(&mut self, results: &mut Results) -> Polled {
-        self.runner.poll(results)
+        let polled = self.runner.poll(results);
+        if let Some(line) = self.tx.as_ref().and_then(|t| t.problem()) {
+            results.problem(&line);
+        }
+        polled
     }
 
     fn loss(&self) -> Option<LossReport> {
@@ -612,6 +631,28 @@ impl Source for UsrpSource {
 
     fn reconnect(&mut self) -> Result<(), DriverError> {
         self.runner.reconnect()
+    }
+
+    fn tx_schema(&self) -> Option<Arc<sdrkit_core::Schema>> {
+        let limits = self.runner.capabilities().transmit.as_ref()?;
+        Some(sdrkit_driver_core::tx_schema(
+            UsrpTxSetting::SETTINGS,
+            limits,
+        ))
+    }
+
+    fn transmitter(&mut self, values: &Values) -> Result<Box<dyn Transmitter>, DriverError> {
+        if self.tx.as_ref().is_some_and(|t| !t.is_closed()) {
+            return Err(DriverError::NotNow {
+                state: Doing::Running,
+            });
+        }
+        let board = self.shared.board().ok_or(DriverError::NotNow {
+            state: Doing::Stopped,
+        })?;
+        let (t, shared) = tx::UsrpTransmitter::open(board, self.shared.clone(), values)?;
+        self.tx = Some(shared);
+        Ok(Box::new(t))
     }
 
     fn layout(&self) -> StreamLayout {

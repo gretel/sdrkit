@@ -10,17 +10,18 @@ use crate::{
     Antenna, GainMode2, Receivers, UsrpSetting, GAIN2, GAIN_MODE, GAIN_MODE2, IMAGES, RECEIVERS,
     ANTENNA, DC_REMOVAL,
 };
-use sdrkit_core::{Hz, Results, SettingSet, Values};
+use sdrkit_core::{Complex32, Hz, Results, SettingSet, Values};
 use sdrkit_driver_core::runner::{Radio, RadioStream, Sink, StreamCtx};
 use sdrkit_driver_core::sample;
 use sdrkit_driver_core::{
     own_id, Capabilities, DriverError, RadioSetting, RateLimits, RingStats, RingWriter, StreamLayout,
     AGC, BANDWIDTH, CENTRE, GAIN, RATE,
 };
-use sdrkit_driver_usb::{Speed, UsbDeviceInfo};
+use sdrkit_driver_usb::{Speed, UsbDeviceInfo, UsbError};
 use sdrkit_graph::stream::SampleType;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use usrp_b2xx::clock::{MAX_SAMPLE_RATE_1CH, MAX_SAMPLE_RATE_2CH, MIN_SAMPLE_RATE};
 use usrp_b2xx::rfic::{MAX_BW, MAX_RX_GAIN, MIN_BW};
 use usrp_b2xx::{
@@ -98,6 +99,24 @@ pub(crate) trait Board: Send + Sync {
     fn ticks_per_sample(&self) -> u32;
     /// Starts continuous reception on `ch`.
     fn start_rx(&self, ch: &[Channel]) -> Result<Box<dyn RxRead>, DeviceError>;
+    /// Tunes the transmit LO.
+    fn set_tx_frequency(&self, ch: Channel, hz: f64) -> Result<(), DeviceError>;
+    /// Sets the transmit analogue filter width in Hz.
+    fn set_tx_bandwidth(&self, ch: Channel, hz: f64) -> Result<(), DeviceError>;
+    /// Sets the transmit gain of `ch` in dB.
+    fn set_tx_gain(&self, ch: Channel, db: f64) -> Result<(), DeviceError>;
+    /// Enables exactly the given transmit chains and disables the others.
+    fn set_tx_channels(&self, ch: &[Channel]) -> Result<(), DeviceError>;
+    /// Starts a continuous transmit stream on `ch`.
+    fn start_tx(&self, ch: &[Channel]) -> Result<Box<dyn TxFeed>, DeviceError>;
+}
+
+/// A running transmit stream from a [`Board`].
+pub(crate) trait TxFeed: Send {
+    /// Queues one slice of samples per channel, all of the same length.
+    fn send(&mut self, iq: &[&[Complex32]]) -> Result<(), DeviceError>;
+    /// Ends the burst with an end-of-burst marker and waits for its acknowledgement.
+    fn finish(&mut self) -> Result<(), DeviceError>;
 }
 
 /// A running receive stream from a [`Board`].
@@ -145,6 +164,25 @@ impl RxRead for CrateRx {
 impl Drop for CrateRx {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// The vendored crate's transmit stream behind [`TxFeed`].
+struct CrateTx {
+    stream: Option<usrp_b2xx::TxStream>,
+}
+
+impl TxFeed for CrateTx {
+    fn send(&mut self, iq: &[&[Complex32]]) -> Result<(), DeviceError> {
+        self.stream
+            .as_mut()
+            .ok_or(DeviceError::StreamClosed)?
+            .send(iq)
+    }
+
+    fn finish(&mut self) -> Result<(), DeviceError> {
+        let stream = self.stream.take().ok_or(DeviceError::StreamClosed)?;
+        stream.finish()
     }
 }
 
@@ -200,6 +238,28 @@ impl Board for UsrpBoard {
             stream: Some(self.device.start_rx(ch)?),
         }))
     }
+
+    fn set_tx_frequency(&self, ch: Channel, hz: f64) -> Result<(), DeviceError> {
+        self.device.set_tx_frequency(ch, hz)
+    }
+
+    fn set_tx_bandwidth(&self, ch: Channel, hz: f64) -> Result<(), DeviceError> {
+        self.device.set_tx_bandwidth(ch, hz)
+    }
+
+    fn set_tx_gain(&self, ch: Channel, db: f64) -> Result<(), DeviceError> {
+        self.device.set_tx_gain(ch, db)
+    }
+
+    fn set_tx_channels(&self, ch: &[Channel]) -> Result<(), DeviceError> {
+        self.device.set_tx_channels(ch)
+    }
+
+    fn start_tx(&self, ch: &[Channel]) -> Result<Box<dyn TxFeed>, DeviceError> {
+        Ok(Box::new(CrateTx {
+            stream: Some(self.device.start_tx(ch)?),
+        }))
+    }
 }
 
 /// The second ring of a two-receiver (`receivers=both`) stream, handed from the source to its radio and back.
@@ -232,6 +292,91 @@ impl RestartKey {
     }
 }
 
+/// The hand-over of a half-duplex board between receive and transmit: the transmitter asks the receive worker
+/// to release the crate's receive stream before a two-channel transmit stream starts (1 RX + 2 TX is not valid on
+/// the hardware), and asks it to start again after the transmitter disarms.
+#[derive(Default)]
+pub(crate) struct RxGate {
+    inner: Mutex<RxGateState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct RxGateState {
+    /// The receive worker has the crate's receive stream open.
+    rx_open: bool,
+    /// The receive worker released the receive stream and waits for the pause to end.
+    rx_paused: bool,
+    /// The transmitter asks the receive stream to release the board.
+    pause_requested: bool,
+    /// The transmitter holds the board in half-duplex mode.
+    tx_active: bool,
+}
+
+impl RxGate {
+    /// The receive worker opens its crate receive stream.
+    pub fn rx_begin(&self) {
+        let mut g = lock(&self.inner);
+        g.rx_open = true;
+        g.rx_paused = false;
+        self.cv.notify_all();
+    }
+
+    /// The receive worker has closed its crate receive stream.
+    pub fn rx_end(&self) {
+        let mut g = lock(&self.inner);
+        g.rx_open = false;
+        g.rx_paused = false;
+        self.cv.notify_all();
+    }
+
+    /// Asks the receive worker to release the board and waits until the crate's receive stream is closed.
+    pub fn request_pause(&self) {
+        let mut g = lock(&self.inner);
+        g.pause_requested = true;
+        g.tx_active = true;
+        self.cv.notify_all();
+        while g.rx_open && !g.rx_paused {
+            g = self
+                .cv
+                .wait(g)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// The receive worker has stopped the crate's receive stream and waits for the transmitter.
+    pub fn mark_paused(&self) {
+        let mut g = lock(&self.inner);
+        g.rx_paused = true;
+        self.cv.notify_all();
+    }
+
+    /// The receive worker started its crate receive stream again.
+    pub fn mark_resumed(&self) {
+        let mut g = lock(&self.inner);
+        g.rx_paused = false;
+        self.cv.notify_all();
+    }
+
+    /// Ends the pause: the transmitter went off air and the receive worker may start again.
+    pub fn release_pause(&self) {
+        let mut g = lock(&self.inner);
+        g.pause_requested = false;
+        g.tx_active = false;
+        self.cv.notify_all();
+    }
+
+    /// True while the transmitter asks the receive worker to pause.
+    pub fn wants_pause(&self) -> bool {
+        lock(&self.inner).pause_requested
+    }
+
+    /// True while the transmitter holds the board in half-duplex mode.
+    pub fn tx_active(&self) -> bool {
+        lock(&self.inner).tx_active
+    }
+}
+
 /// State shared by the radio, its stream worker and the runner's hooks.
 pub(crate) struct RadioShared {
     /// The settings that the open radio has in force; a change that differs needs a restart.
@@ -242,6 +387,16 @@ pub(crate) struct RadioShared {
     pub aux: AuxRing,
     /// The counters of the second ring, for its DC removal.
     pub aux_stats: Mutex<Option<Arc<RingStats>>>,
+    /// The board open now, for the transmitter.
+    pub board: Mutex<Option<Arc<dyn Board>>>,
+    /// The receive settings in force: the receive rate and receivers the transmitter follows.
+    pub rx_config: Mutex<RxConfig>,
+    /// Hand-over between receive and transmit on a half-duplex layout.
+    pub gate: RxGate,
+    /// Transmit fault reports since the source opened (for the loss report).
+    pub tx_faults: AtomicU64,
+    /// The link was lost (an unplug seen while streaming or transmitting).
+    pub link_lost: AtomicBool,
 }
 
 impl RadioShared {
@@ -256,7 +411,22 @@ impl RadioShared {
             counters: Mutex::new(RxStats::default()),
             aux,
             aux_stats: Mutex::new(None),
+            board: Mutex::new(None),
+            rx_config: Mutex::new(RxConfig::default()),
+            gate: RxGate::default(),
+            tx_faults: AtomicU64::new(0),
+            link_lost: AtomicBool::new(false),
         }
+    }
+
+    /// The board open now.
+    pub fn board(&self) -> Option<Arc<dyn Board>> {
+        lock(&self.board).clone()
+    }
+
+    /// The receive settings in force.
+    pub fn rx_config(&self) -> RxConfig {
+        lock(&self.rx_config).clone()
     }
 }
 
@@ -465,6 +635,8 @@ impl UsrpRadio {
     /// A radio over `board` sharing its counters and restart key with the rest of the open board.
     pub fn new(board: Arc<dyn Board>, shared: Arc<RadioShared>) -> Self {
         let facts = board.facts();
+        *lock(&shared.board) = Some(board.clone());
+        shared.link_lost.store(false, Ordering::Release);
         UsrpRadio {
             board,
             facts,
@@ -575,7 +747,8 @@ impl Radio for UsrpRadio {
         } else {
             self.apply_all(&new)?;
         }
-        *lock(&self.config) = new;
+        *lock(&self.config) = new.clone();
+        *lock(&self.shared.rx_config) = new;
         *lock(&self.shared.restart) = RestartKey::of(values);
         if let Some(stats) = lock(&self.shared.aux_stats).clone() {
             sdrkit_driver_core::dc::follow(&stats, values);
@@ -584,6 +757,9 @@ impl Radio for UsrpRadio {
     }
 
     fn stream(&mut self, _abort: &Arc<sdrkit_driver_core::net::Abort>) -> Result<UsrpStream, DriverError> {
+        if self.shared.gate.tx_active() {
+            return Err(DriverError::Busy);
+        }
         let config = lock(&self.config).clone();
         let channels: Vec<Channel> = match config.receivers {
             Receivers::One => vec![Channel::A],
@@ -591,6 +767,7 @@ impl Radio for UsrpRadio {
         };
         *lock(&self.shared.counters) = RxStats::default();
         let reader = self.board.start_rx(&channels).map_err(device_error)?;
+        self.shared.gate.rx_begin();
         let aux = if config.receivers == Receivers::Both {
             if let Some(stats) = lock(&self.shared.aux_stats).clone() {
                 stats.set_dc_removal(config.dc_removal);
@@ -604,13 +781,15 @@ impl Radio for UsrpRadio {
             self.board.clone(),
             self.shared.clone(),
             &config,
-            channels.len(),
+            channels,
             reader,
             aux,
         ))
     }
 
-    fn close(&mut self) {}
+    fn close(&mut self) {
+        lock(&self.shared.board).take();
+    }
 
     /// The rate of the ring(s): twice the rate per receiver for the interleaved layout.
     fn rate_hz(&self) -> Hz {
@@ -637,7 +816,7 @@ impl Radio for UsrpRadio {
             gain_db: Some((0.0, MAX_GAIN_DB, 1.0)),
             bandwidth_hz: Some((MIN_BW_HZ, MAX_BW_HZ)),
             has_agc: true,
-            transmit: None,
+            transmit: Some(crate::tx::tx_limits(self.facts.channels)),
             has_bias_tee: false,
             realtime: true,
             common_rates_hz: COMMON_RATES_HZ.to_vec(),
@@ -684,9 +863,12 @@ impl Radio for UsrpRadio {
 /// The receive stream worker: a buffer at a time from the board's receive stream, converted from `Complex<f32>` to
 /// `Cs16` and written into the ring(s).
 pub struct UsrpStream {
+    board: Arc<dyn Board>,
     shared: Arc<RadioShared>,
     layout: StreamLayout,
     active: usize,
+    channels: Vec<Channel>,
+    rate: Hz,
     reader: Option<Box<dyn RxRead>>,
     aux: Option<RingWriter>,
     pending: [Option<RxBuffer>; 2],
@@ -703,16 +885,20 @@ impl UsrpStream {
         board: Arc<dyn Board>,
         shared: Arc<RadioShared>,
         config: &RxConfig,
-        active: usize,
+        channels: Vec<Channel>,
         reader: Box<dyn RxRead>,
         aux: Option<RingWriter>,
     ) -> Self {
         let layout = config.receivers.layout();
         let ticks_per_sample = board.ticks_per_sample().max(1);
+        let active = channels.len();
         UsrpStream {
+            board,
             shared,
             layout,
             active,
+            channels,
+            rate: config.rate,
             reader: Some(reader),
             aux,
             pending: [None, None],
@@ -723,6 +909,44 @@ impl UsrpStream {
             bytes: Vec::new(),
             scratch: Vec::new(),
         }
+    }
+
+    /// Releases the crate's receive stream while a half-duplex transmitter holds the board, then starts it again
+    /// when the transmitter disarms. Returns false when the stream is stopping while paused.
+    fn pause(&mut self, sink: &mut Sink, ctx: &StreamCtx) -> Result<bool, DriverError> {
+        let paused_at = Instant::now();
+        if let Some(mut r) = self.reader.take() {
+            r.stop();
+        }
+        self.pending = [None, None];
+        self.last = [None, None];
+        self.pending_gap = false;
+        self.pending_seen = 0;
+        self.shared.gate.mark_paused();
+        loop {
+            if ctx.stopping() || sink.closed() {
+                return Ok(false);
+            }
+            if !self.shared.gate.wants_pause() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let reader = match self.board.start_rx(&self.channels) {
+            Ok(r) => r,
+            Err(_) if ctx.stopping() || sink.closed() => return Ok(false),
+            Err(e) => {
+                if matches!(e, DeviceError::Usb(UsbError::Unplugged | UsbError::NoDevice)) {
+                    self.shared.link_lost.store(true, Ordering::Release);
+                }
+                return Err(device_error(e));
+            }
+        };
+        self.reader = Some(reader);
+        self.shared.gate.mark_resumed();
+        let gap = (paused_at.elapsed().as_secs_f64() * self.rate).round().max(0.0) as u64;
+        sink.deliberate_gap(gap);
+        Ok(true)
     }
 
     fn update_stats(&self) {
@@ -909,6 +1133,12 @@ impl RadioStream for UsrpStream {
             if ctx.stopping() || sink.closed() {
                 return Ok(());
             }
+            if self.shared.gate.wants_pause() {
+                if !self.pause(sink, ctx)? {
+                    return Ok(());
+                }
+                continue;
+            }
             let got = self
                 .reader
                 .as_mut()
@@ -926,6 +1156,9 @@ impl RadioStream for UsrpStream {
                     if ctx.stopping() || sink.closed() {
                         return Ok(());
                     }
+                    if matches!(e, DeviceError::Usb(UsbError::Unplugged | UsbError::NoDevice)) {
+                        self.shared.link_lost.store(true, Ordering::Release);
+                    }
                     if matches!(e, DeviceError::StreamClosed) {
                         return Err(DriverError::Net(sdrkit_core::NetError::Closed));
                     }
@@ -941,6 +1174,7 @@ impl Drop for UsrpStream {
         if let Some(mut r) = self.reader.take() {
             r.stop();
         }
+        self.shared.gate.rx_end();
         if let Some(w) = self.aux.take() {
             let mut home = lock(&self.shared.aux);
             if home.is_none() {

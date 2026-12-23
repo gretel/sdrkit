@@ -46,6 +46,11 @@ removing the `nusb` and `tokio` dependencies:
 - `RxStream::recv_timeout(timeout)` waits up to `timeout` for the next buffer, returning `Ok(None)`
   on timeout, so the driver's receive worker can watch for a stop while the stream carries no data.
 - `GainMode` gained `Hybrid` (register 0x0FA mode bits 0x03), for the `hybrid` gain mode setting.
+- `device::TX_START_LEAD` and `device::MIN_COMMAND_LEAD` are public, so the sdrkit driver can report the
+  fixed lead of a timed transmit start from `Transmitter::start_latency` and test it against the minimum lead.
+- `Device::start_tx` gives every `TxStream` a timed start at `TX_START_LEAD` (previously only two-channel
+  streams were timed; a one-channel stream started as soon as data arrived). The sdrkit driver transmits
+  timed bursts on both one- and two-channel boards through `TxStream` and relies on the fixed lead.
 
 
 ## The sdrkit driver crate

@@ -474,9 +474,9 @@ const MAPPING_PROBE_MARGIN: f64 = 6.0;
 /// at unity. Measured: constant across sample rates, channels and
 /// one- or two-channel starts.
 const RX_START_LATENCY: u64 = 7;
-/// Shortest time ahead, in seconds, at which a timed receive command is
+/// Shortest time ahead, in seconds, at which a timed command is
 /// accepted: enough for its register writes to reach the device.
-const MIN_COMMAND_LEAD: f64 = 0.005;
+pub const MIN_COMMAND_LEAD: f64 = 0.005;
 /// Generous bound on the samples the device can hold ahead of the
 /// transmitter (FPGA and USB controller buffers together).
 const DEVICE_TX_BUFFER_SAMPLES: f64 = 32768.0;
@@ -497,8 +497,10 @@ const RX_START_LEAD: f64 = 0.05;
 /// milliseconds.
 const ALIGN_RX_LEAD: f64 = 0.01;
 const ALIGN_TX_LEAD: f64 = 0.04;
-/// Lead time given to an aligned transmission, in seconds.
-const TX_START_LEAD: f64 = 0.1;
+/// Lead time given to a timed transmission (aligned bursts and transmitted
+/// streams), in seconds. Every transmitted burst and stream starts at a
+/// device time this far in the future.
+pub const TX_START_LEAD: f64 = 0.1;
 const TIME_SOURCE_NONE: u32 = 3;
 const TIME_CTRL_LATCH_PPS: u32 = 1 << 1;
 const TIME_SYNC_LATCH: u32 = 1 << 2;
@@ -1528,9 +1530,10 @@ impl Device {
             inner: Arc::clone(inner),
             pending: vec![Vec::new(); radios.len()],
             closing: std::collections::VecDeque::new(),
-            // Two channels start together at a time chosen when the first
-            // packets are ready; one channel starts as soon as data arrives.
-            start: (radios.len() > 1).then_some(0),
+            // Every stream starts at a device time chosen when its first
+            // packets are ready, so one-channel and two-channel streams
+            // alike start at the same fixed lead.
+            start: Some(0),
             radios,
             started: false,
             underflows: 0,
@@ -1752,7 +1755,8 @@ impl Device {
 /// [`finish`](Self::finish) ends the transmission cleanly.
 ///
 /// With two channels, the first samples of both leave on the same
-/// sample-clock tick and stay aligned unless an underflow occurs.
+/// sample-clock tick and stay aligned unless an underflow occurs. Every
+/// stream starts at a device time [`TX_START_LEAD`] in the future.
 ///
 /// While a `TxStream` exists it has the transmit path to itself: bursts
 /// sent with [`Device::transmit`] wait for it to finish, and starting a
@@ -1766,7 +1770,7 @@ pub struct TxStream {
     pending: Vec<Vec<Complex<f32>>>,
     /// End-of-burst packets built by `finish` and not yet submitted.
     closing: std::collections::VecDeque<Vec<u8>>,
-    /// Start time for the first packet of a two-channel stream.
+    /// Start time for the first packet of the stream.
     start: Option<u64>,
     started: bool,
     underflows: u64,
@@ -1945,8 +1949,8 @@ impl TxStream {
         Ok(())
     }
 
-    /// Before the first packets of a two-channel stream go out, choose
-    /// their common start time.
+    /// Before the first packets of a stream go out, choose their common start
+    /// time.
     fn choose_start(&mut self) -> Result<(), Error> {
         if self.started {
             return Ok(());
@@ -3296,6 +3300,11 @@ mod tests {
         assert_eq!((radio_sid(0), radio_sid(1)), (0x10, 0x20));
         assert_eq!((rx_data_sid(0), rx_data_sid(1)), (0xA0, 0xB0));
         assert_eq!((tx_data_sid(0), tx_data_sid(1)), (0x50, 0x60));
+    }
+
+    #[test]
+    fn start_lead_is_at_least_the_minimum_command_lead() {
+        assert!(TX_START_LEAD >= MIN_COMMAND_LEAD);
     }
 
     #[test]
