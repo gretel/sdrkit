@@ -1,0 +1,951 @@
+//! One open USRP B2xx board as the driver work with it: what the device says, the receive settings in force, the
+//! receive stream worker that converts its `Complex<f32>` buffers to `Cs16` in the ring(s), and the readings it
+//! reports.
+//!
+//! The hardware bring-up lives in the vendored `usrp_b2xx` crate behind [`Board`]; the driver's control path talks
+//! only to that trait, so the settings mapping, layout and worker logic are tested with a fake board.
+
+use crate::error::device_error;
+use crate::{
+    Antenna, GainMode2, Receivers, UsrpSetting, GAIN2, GAIN_MODE, GAIN_MODE2, IMAGES, RECEIVERS,
+    ANTENNA, DC_REMOVAL,
+};
+use sdrkit_core::{Hz, Results, SettingSet, Values};
+use sdrkit_driver_core::runner::{Radio, RadioStream, Sink, StreamCtx};
+use sdrkit_driver_core::sample;
+use sdrkit_driver_core::{
+    own_id, Capabilities, DriverError, RadioSetting, RateLimits, RingStats, RingWriter, StreamLayout,
+    AGC, BANDWIDTH, CENTRE, GAIN, RATE,
+};
+use sdrkit_driver_usb::{Speed, UsbDeviceInfo};
+use sdrkit_graph::stream::SampleType;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use usrp_b2xx::clock::{MAX_SAMPLE_RATE_1CH, MAX_SAMPLE_RATE_2CH, MIN_SAMPLE_RATE};
+use usrp_b2xx::rfic::{MAX_BW, MAX_RX_GAIN, MIN_BW};
+use usrp_b2xx::{
+    Channel, Direction, Error as DeviceError, GainMode as ChipGainMode, Identity, Product,
+    RxBuffer, RxPort, RxStats, RxStream,
+};
+
+/// The lowest frequency the board is specified for, in Hz.
+pub const MIN_FREQ_HZ: Hz = 70e6;
+/// The highest frequency the board is specified for, in Hz.
+pub const MAX_FREQ_HZ: Hz = 6e9;
+/// The lowest sample rate per channel, in Hz.
+pub const MIN_RATE_HZ: Hz = MIN_SAMPLE_RATE;
+/// The highest sample rate with one receiver active, in Hz.
+pub const MAX_RATE_1CH_HZ: Hz = MAX_SAMPLE_RATE_1CH;
+/// The highest sample rate with two receivers active, in Hz.
+pub const MAX_RATE_2CH_HZ: Hz = MAX_SAMPLE_RATE_2CH;
+/// The narrowest analogue filter width, in Hz.
+pub const MIN_BW_HZ: Hz = MIN_BW;
+/// The widest analogue filter width, in Hz.
+pub const MAX_BW_HZ: Hz = MAX_BW;
+/// The highest receive gain, in dB.
+pub const MAX_GAIN_DB: f64 = MAX_RX_GAIN;
+/// The sample rate used when the setting is 0 (automatic).
+pub const DEFAULT_RATE_HZ: Hz = usrp_b2xx::device::DEFAULT_SAMPLE_RATE;
+/// The longest wait of one receive read; the worker looks for a stop between reads.
+pub const READ_SLICE: Duration = Duration::from_millis(20);
+
+/// The usual rates the board offers.
+pub const COMMON_RATES_HZ: &[Hz] = &[
+    1e6, 2e6, 4e6, 5.76e6, 8e6, 10e6, 12.5e6, 16e6, 20e6, 30.72e6, 61.44e6,
+];
+/// The usual analogue filter widths the board offers.
+pub const COMMON_BANDWIDTHS_HZ: &[Hz] = &[
+    0.2e6, 0.5e6, 1e6, 2e6, 5e6, 10e6, 20e6, 40e6, 56e6,
+];
+
+/// What the board is, read when it opens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Facts {
+    /// Identity from the board EEPROM.
+    pub identity: Identity,
+    /// FPGA compatibility number `(major, minor)`.
+    pub fpga_version: (u16, u16),
+    /// FX3 firmware compatibility number `(major, minor)`.
+    pub firmware_version: (u8, u8),
+    /// The negotiated USB speed.
+    pub speed: Speed,
+    /// The number of RF channels on this board (1 or 2).
+    pub channels: usize,
+}
+
+/// The operations the driver uses on an open board. The real implementation wraps [`usrp_b2xx::Device`]; tests
+/// substitute a fake.
+pub(crate) trait Board: Send + Sync {
+    /// What the board is.
+    fn facts(&self) -> Facts;
+    /// Sets the sample rate, in samples per second.
+    fn set_sample_rate(&self, sps: f64) -> Result<(), DeviceError>;
+    /// Tunes the receive LO.
+    fn set_rx_frequency(&self, ch: Channel, hz: f64) -> Result<(), DeviceError>;
+    /// Sets the receive gain of `ch` in dB.
+    fn set_rx_gain(&self, ch: Channel, db: f64) -> Result<(), DeviceError>;
+    /// Sets the receive gain mode of `ch`.
+    fn set_rx_gain_mode(&self, ch: Channel, mode: ChipGainMode) -> Result<(), DeviceError>;
+    /// Sets the receive analogue filter width in Hz.
+    fn set_rx_bandwidth(&self, ch: Channel, hz: f64) -> Result<(), DeviceError>;
+    /// Selects the receive RF port of `ch`.
+    fn set_rx_port(&self, ch: Channel, port: RxPort) -> Result<(), DeviceError>;
+    /// True when the synthesizer of `direction` reports lock.
+    fn lo_locked(&self, direction: Direction) -> Result<bool, DeviceError>;
+    /// The last sample alignment calibration: loopback delay and added delay per channel.
+    fn rx_alignment(&self) -> Option<[(usize, u8); 2]>;
+    /// Sample-clock ticks per sample at the current rate.
+    fn ticks_per_sample(&self) -> u32;
+    /// Starts continuous reception on `ch`.
+    fn start_rx(&self, ch: &[Channel]) -> Result<Box<dyn RxRead>, DeviceError>;
+}
+
+/// A running receive stream from a [`Board`].
+pub(crate) trait RxRead: Send {
+    /// Waits up to `timeout` for the next buffer; `Ok(None)` when none arrived.
+    fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<RxBuffer>, DeviceError>;
+    /// The receive counters of the stream.
+    fn stats(&self) -> RxStats;
+    /// Stops the stream and waits for its receive path to be released.
+    fn stop(&mut self);
+}
+
+/// A real opened board: its device and the bus description it was opened with.
+pub(crate) struct UsrpBoard {
+    /// The vendored crate's device handle.
+    pub device: usrp_b2xx::Device,
+    /// The device as the USB bus listed it.
+    pub info: UsbDeviceInfo,
+}
+
+/// The vendored crate's receive stream behind [`RxRead`], keeping the timeout read for a prompt stop.
+struct CrateRx {
+    stream: Option<RxStream>,
+}
+
+impl RxRead for CrateRx {
+    fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<RxBuffer>, DeviceError> {
+        self.stream
+            .as_mut()
+            .ok_or(DeviceError::StreamClosed)?
+            .recv_timeout(timeout)
+    }
+
+    fn stats(&self) -> RxStats {
+        self.stream.as_ref().map(RxStream::stats).unwrap_or_default()
+    }
+
+    fn stop(&mut self) {
+        if let Some(s) = self.stream.take() {
+            s.stop();
+        }
+    }
+}
+
+impl Drop for CrateRx {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Board for UsrpBoard {
+    fn facts(&self) -> Facts {
+        Facts {
+            identity: self.device.identity().clone(),
+            fpga_version: self.device.fpga_version(),
+            firmware_version: self.device.firmware_version(),
+            speed: self.info.speed,
+            channels: self.device.num_channels(),
+        }
+    }
+
+    fn set_sample_rate(&self, sps: f64) -> Result<(), DeviceError> {
+        self.device.set_sample_rate(sps)
+    }
+
+    fn set_rx_frequency(&self, ch: Channel, hz: f64) -> Result<(), DeviceError> {
+        self.device.set_rx_frequency(ch, hz)
+    }
+
+    fn set_rx_gain(&self, ch: Channel, db: f64) -> Result<(), DeviceError> {
+        self.device.set_rx_gain(ch, db)
+    }
+
+    fn set_rx_gain_mode(&self, ch: Channel, mode: ChipGainMode) -> Result<(), DeviceError> {
+        self.device.set_rx_gain_mode(ch, mode)
+    }
+
+    fn set_rx_bandwidth(&self, ch: Channel, hz: f64) -> Result<(), DeviceError> {
+        self.device.set_rx_bandwidth(ch, hz)
+    }
+
+    fn set_rx_port(&self, ch: Channel, port: RxPort) -> Result<(), DeviceError> {
+        self.device.set_rx_port(ch, port)
+    }
+
+    fn lo_locked(&self, direction: Direction) -> Result<bool, DeviceError> {
+        self.device.lo_locked(direction)
+    }
+
+    fn rx_alignment(&self) -> Option<[(usize, u8); 2]> {
+        self.device.rx_alignment()
+    }
+
+    fn ticks_per_sample(&self) -> u32 {
+        self.device.ticks_per_sample()
+    }
+
+    fn start_rx(&self, ch: &[Channel]) -> Result<Box<dyn RxRead>, DeviceError> {
+        Ok(Box::new(CrateRx {
+            stream: Some(self.device.start_rx(ch)?),
+        }))
+    }
+}
+
+/// The second ring of a two-receiver (`receivers=both`) stream, handed from the source to its radio and back.
+pub(crate) type AuxRing = Arc<Mutex<Option<RingWriter>>>;
+
+/// Locks `m`, also after a panic of another holder.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The items of the settings that need the stream stopped and started again with a new layout or images.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RestartKey {
+    /// The requested sample rate.
+    pub rate: Hz,
+    /// The receivers in the stream.
+    pub receivers: Receivers,
+    /// The images folder.
+    pub images: String,
+}
+
+impl RestartKey {
+    /// The restart key of `values`.
+    pub fn of(values: &Values) -> RestartKey {
+        RestartKey {
+            rate: values.get(&RATE),
+            receivers: values.get(&RECEIVERS),
+            images: values.get(&IMAGES).trim().to_owned(),
+        }
+    }
+}
+
+/// State shared by the radio, its stream worker and the runner's hooks.
+pub(crate) struct RadioShared {
+    /// The settings that the open radio has in force; a change that differs needs a restart.
+    pub restart: Mutex<RestartKey>,
+    /// The latest receive counters.
+    pub counters: Mutex<RxStats>,
+    /// The second ring of `receivers=both`.
+    pub aux: AuxRing,
+    /// The counters of the second ring, for its DC removal.
+    pub aux_stats: Mutex<Option<Arc<RingStats>>>,
+}
+
+impl RadioShared {
+    /// Shared state with no stream started yet.
+    pub fn new(aux: AuxRing) -> Self {
+        RadioShared {
+            restart: Mutex::new(RestartKey {
+                rate: 0.0,
+                receivers: Receivers::One,
+                images: String::new(),
+            }),
+            counters: Mutex::new(RxStats::default()),
+            aux,
+            aux_stats: Mutex::new(None),
+        }
+    }
+}
+
+/// The receive settings, resolved from the values of a radio.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RxConfig {
+    /// Centre frequency in Hz.
+    pub centre: Hz,
+    /// Sample rate per receiver in Hz.
+    pub rate: Hz,
+    /// Analogue filter width in Hz (from the rate when the setting is 0).
+    pub bandwidth: Hz,
+    /// Gain of receiver A in dB.
+    pub gain: f64,
+    /// Gain of receiver B in dB (channel A's when the setting follows it).
+    pub gain2: f64,
+    /// Gain mode of receiver A.
+    pub gainmode: ChipGainMode,
+    /// Gain mode of receiver B (channel A's when the setting follows it).
+    pub gainmode2: ChipGainMode,
+    /// Receive RF port of channel A.
+    pub antenna: RxPort,
+    /// How the receivers lie in the ring(s).
+    pub receivers: Receivers,
+    /// Images folder, trimmed; empty for the search order.
+    pub images: String,
+    /// Software DC removal of the ring.
+    pub dc_removal: bool,
+}
+
+impl Default for RxConfig {
+    fn default() -> Self {
+        RxConfig {
+            centre: 100e6,
+            rate: DEFAULT_RATE_HZ,
+            bandwidth: 1e6,
+            gain: 30.0,
+            gain2: 30.0,
+            gainmode: ChipGainMode::Manual,
+            gainmode2: ChipGainMode::Manual,
+            antenna: RxPort::Rx2,
+            receivers: Receivers::One,
+            images: String::new(),
+            dc_removal: true,
+        }
+    }
+}
+
+impl RxConfig {
+    /// The settings of `values` for a board with `facts`.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::Refused`] for a two-channel layout on a one-channel board, a frequency outside 70 MHz to 6 GHz,
+    /// a rate outside the limits for the receivers active, a filter width outside its limits, or a gain outside the
+    /// receive gain range of the crate.
+    pub fn from_values(values: &Values, facts: &Facts) -> Result<RxConfig, DriverError> {
+        let receivers = values.get(&RECEIVERS);
+        if receivers != Receivers::One && facts.channels < 2 {
+            return Err(DriverError::Refused {
+                id: own_id(UsrpSetting::Receivers),
+            });
+        }
+        let centre = values.get(&CENTRE);
+        if !centre.is_finite() || !(MIN_FREQ_HZ..=MAX_FREQ_HZ).contains(&centre) {
+            return Err(DriverError::Refused {
+                id: RadioSetting::Centre.id(),
+            });
+        }
+        let asked_rate = values.get(&RATE);
+        let rate = if asked_rate > 0.0 {
+            asked_rate
+        } else {
+            DEFAULT_RATE_HZ
+        };
+        let max_rate = max_rate_hz(receivers);
+        if !rate.is_finite() || rate < MIN_RATE_HZ || rate > max_rate {
+            return Err(DriverError::Refused {
+                id: RadioSetting::Rate.id(),
+            });
+        }
+        let bw_set = values.get(&BANDWIDTH);
+        if !bw_set.is_finite()
+            || bw_set < 0.0
+            || (bw_set > 0.0 && !(MIN_BW_HZ..=MAX_BW_HZ).contains(&bw_set))
+        {
+            return Err(DriverError::Refused {
+                id: RadioSetting::Bandwidth.id(),
+            });
+        }
+        let bandwidth = if bw_set > 0.0 {
+            bw_set
+        } else {
+            rate.clamp(MIN_BW_HZ, MAX_BW_HZ)
+        };
+        let gain = values.get(&GAIN);
+        if !gain.is_finite() || !(0.0..=MAX_GAIN_DB).contains(&gain) {
+            return Err(DriverError::Refused {
+                id: RadioSetting::Gain.id(),
+            });
+        }
+        let gain2_set = values.get(&GAIN2);
+        if !gain2_set.is_finite()
+            || (gain2_set != -1.0 && !(0.0..=MAX_GAIN_DB).contains(&gain2_set))
+        {
+            return Err(DriverError::Refused {
+                id: own_id(UsrpSetting::Gain2),
+            });
+        }
+        let gain2 = if gain2_set < 0.0 { gain } else { gain2_set };
+        let agc = values.get(&AGC);
+        let gainmode = if agc {
+            values.get(&GAIN_MODE).chip()
+        } else {
+            ChipGainMode::Manual
+        };
+        let gainmode2 = if !agc {
+            ChipGainMode::Manual
+        } else {
+            match values.get(&GAIN_MODE2) {
+                GainMode2::Follow => gainmode,
+                m => m.chip(),
+            }
+        };
+        let antenna = match values.get(&ANTENNA) {
+            Antenna::Rx2 => RxPort::Rx2,
+            Antenna::TxRx => RxPort::TxRx,
+        };
+        Ok(RxConfig {
+            centre,
+            rate,
+            bandwidth,
+            gain,
+            gain2,
+            gainmode,
+            gainmode2,
+            antenna,
+            receivers,
+            images: values.get(&IMAGES).trim().to_owned(),
+            dc_removal: values.get(&DC_REMOVAL),
+        })
+    }
+}
+
+/// The highest rate per channel for `receivers`.
+pub(crate) fn max_rate_hz(receivers: Receivers) -> Hz {
+    match receivers {
+        Receivers::One => MAX_RATE_1CH_HZ,
+        Receivers::Both | Receivers::Interleaved => MAX_RATE_2CH_HZ,
+    }
+}
+
+/// The rate of the ring(s) for a sample rate per receiver.
+pub(crate) fn ring_rate_hz(config: &RxConfig) -> Hz {
+    match config.receivers {
+        Receivers::Interleaved => config.rate * 2.0,
+        _ => config.rate,
+    }
+}
+
+/// A device model's name for people.
+pub fn product_name(product: Product) -> &'static str {
+    match product {
+        Product::B200 => "B200",
+        Product::B210 => "B210",
+        Product::B200Mini => "B200mini",
+        Product::B205Mini => "B205mini",
+        Product::B206Mini => "B206mini",
+    }
+}
+
+/// A name for the board from its identity.
+pub fn identity_name(identity: &Identity) -> String {
+    let product = product_name(identity.product);
+    let name = identity.name.trim();
+    if name.is_empty() {
+        format!("USRP {product} rev {}", identity.revision)
+    } else if name.to_ascii_uppercase().contains("USRP") {
+        name.to_owned()
+    } else {
+        format!("USRP {product} ({name})")
+    }
+}
+
+/// The name of a USB speed for people.
+pub fn speed_text(speed: Speed) -> &'static str {
+    match speed {
+        Speed::Unknown => "unknown",
+        Speed::Low => "low speed (1.5 Mbit/s)",
+        Speed::Full => "full speed (12 Mbit/s)",
+        Speed::High => "high speed (480 Mbit/s)",
+        Speed::Super => "SuperSpeed (5 Gbit/s)",
+        Speed::SuperPlus => "SuperSpeed+ (10 Gbit/s)",
+    }
+}
+
+/// The receive side of an open board, as the shared runner drives it.
+pub struct UsrpRadio {
+    board: Arc<dyn Board>,
+    facts: Facts,
+    shared: Arc<RadioShared>,
+    config: Mutex<RxConfig>,
+}
+
+impl UsrpRadio {
+    /// A radio over `board` sharing its counters and restart key with the rest of the open board.
+    pub fn new(board: Arc<dyn Board>, shared: Arc<RadioShared>) -> Self {
+        let facts = board.facts();
+        UsrpRadio {
+            board,
+            facts,
+            shared,
+            config: Mutex::new(RxConfig::default()),
+        }
+    }
+
+    /// Applies every setting to the board.
+    fn apply_all(&self, new: &RxConfig) -> Result<(), DriverError> {
+        self.board
+            .set_sample_rate(new.rate)
+            .map_err(device_error)?;
+        self.board
+            .set_rx_frequency(Channel::A, new.centre)
+            .map_err(device_error)?;
+        self.board
+            .set_rx_bandwidth(Channel::A, new.bandwidth)
+            .map_err(device_error)?;
+        self.board
+            .set_rx_port(Channel::A, new.antenna)
+            .map_err(device_error)?;
+        self.board
+            .set_rx_gain_mode(Channel::A, new.gainmode)
+            .map_err(device_error)?;
+        self.board
+            .set_rx_gain(Channel::A, new.gain)
+            .map_err(device_error)?;
+        if new.receivers != Receivers::One {
+            self.board
+                .set_rx_gain_mode(Channel::B, new.gainmode2)
+                .map_err(device_error)?;
+            self.board
+                .set_rx_gain(Channel::B, new.gain2)
+                .map_err(device_error)?;
+        }
+        Ok(())
+    }
+
+    /// Sends only what changed from `old` to `new` while the stream runs.
+    fn apply_live(&self, old: &RxConfig, new: &RxConfig) -> Result<(), DriverError> {
+        if new.rate != old.rate {
+            return Err(DriverError::Refused {
+                id: RadioSetting::Rate.id(),
+            });
+        }
+        if new.receivers != old.receivers {
+            return Err(DriverError::Refused {
+                id: own_id(UsrpSetting::Receivers),
+            });
+        }
+        if new.images != old.images {
+            return Err(DriverError::Refused {
+                id: own_id(UsrpSetting::Images),
+            });
+        }
+        if new.centre != old.centre {
+            self.board
+                .set_rx_frequency(Channel::A, new.centre)
+                .map_err(device_error)?;
+        }
+        if new.bandwidth != old.bandwidth {
+            self.board
+                .set_rx_bandwidth(Channel::A, new.bandwidth)
+                .map_err(device_error)?;
+        }
+        if new.antenna != old.antenna {
+            self.board
+                .set_rx_port(Channel::A, new.antenna)
+                .map_err(device_error)?;
+        }
+        if new.gainmode != old.gainmode {
+            self.board
+                .set_rx_gain_mode(Channel::A, new.gainmode)
+                .map_err(device_error)?;
+        }
+        if new.gain != old.gain {
+            self.board
+                .set_rx_gain(Channel::A, new.gain)
+                .map_err(device_error)?;
+        }
+        if new.receivers != Receivers::One {
+            if new.gainmode2 != old.gainmode2 {
+                self.board
+                    .set_rx_gain_mode(Channel::B, new.gainmode2)
+                    .map_err(device_error)?;
+            }
+            if new.gain2 != old.gain2 {
+                self.board
+                    .set_rx_gain(Channel::B, new.gain2)
+                    .map_err(device_error)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Radio for UsrpRadio {
+    type Stream = UsrpStream;
+
+    /// Not live: applies every setting to the board. Live: sends only what changed. The runner's hook has already
+    /// turned a change of rate, receivers or images into a restart, so those never arrive live.
+    fn configure(&mut self, values: &Values, live: bool) -> Result<String, DriverError> {
+        let new = RxConfig::from_values(values, &self.facts)?;
+        let old = lock(&self.config).clone();
+        if live {
+            self.apply_live(&old, &new)?;
+        } else {
+            self.apply_all(&new)?;
+        }
+        *lock(&self.config) = new;
+        *lock(&self.shared.restart) = RestartKey::of(values);
+        if let Some(stats) = lock(&self.shared.aux_stats).clone() {
+            sdrkit_driver_core::dc::follow(&stats, values);
+        }
+        Ok(String::new())
+    }
+
+    fn stream(&mut self, _abort: &Arc<sdrkit_driver_core::net::Abort>) -> Result<UsrpStream, DriverError> {
+        let config = lock(&self.config).clone();
+        let channels: Vec<Channel> = match config.receivers {
+            Receivers::One => vec![Channel::A],
+            Receivers::Both | Receivers::Interleaved => vec![Channel::A, Channel::B],
+        };
+        *lock(&self.shared.counters) = RxStats::default();
+        let reader = self.board.start_rx(&channels).map_err(device_error)?;
+        let aux = if config.receivers == Receivers::Both {
+            if let Some(stats) = lock(&self.shared.aux_stats).clone() {
+                stats.set_dc_removal(config.dc_removal);
+                stats.restart_dc();
+            }
+            lock(&self.shared.aux).take()
+        } else {
+            None
+        };
+        Ok(UsrpStream::new(
+            self.board.clone(),
+            self.shared.clone(),
+            &config,
+            channels.len(),
+            reader,
+            aux,
+        ))
+    }
+
+    fn close(&mut self) {}
+
+    /// The rate of the ring(s): twice the rate per receiver for the interleaved layout.
+    fn rate_hz(&self) -> Hz {
+        ring_rate_hz(&lock(&self.config))
+    }
+
+    fn centre_hz(&self) -> Hz {
+        lock(&self.config).centre
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let receivers = lock(&self.config).receivers;
+        let max_rate = max_rate_hz(receivers);
+        Capabilities {
+            name: identity_name(&self.facts.identity),
+            rates: RateLimits {
+                min_hz: MIN_RATE_HZ,
+                max_hz: max_rate,
+                ranges: vec![(MIN_RATE_HZ, max_rate)],
+                steady_hz: None,
+            },
+            min_freq_hz: MIN_FREQ_HZ,
+            max_freq_hz: MAX_FREQ_HZ,
+            gain_db: Some((0.0, MAX_GAIN_DB, 1.0)),
+            bandwidth_hz: Some((MIN_BW_HZ, MAX_BW_HZ)),
+            has_agc: true,
+            transmit: None,
+            has_bias_tee: false,
+            realtime: true,
+            common_rates_hz: COMMON_RATES_HZ.to_vec(),
+            common_bandwidths_hz: COMMON_BANDWIDTHS_HZ.to_vec(),
+            gain_steps_db: Vec::new(),
+        }
+    }
+
+    fn sample_type(&self) -> SampleType {
+        SampleType::Cs16
+    }
+
+    /// The restart hook handles a rate change as [`Retuned::NeedsRestart`](sdrkit_driver_core::Retuned), so the runner
+    /// never restarts the stream behind the hook's back.
+    fn live_rate_change(&self) -> bool {
+        true
+    }
+
+    fn check(&self, values: &Values) -> Result<(), DriverError> {
+        RxConfig::from_values(values, &self.facts).map(|_| ())
+    }
+
+    fn status(&self) -> String {
+        let c = lock(&self.config);
+        let what = match c.receivers {
+            Receivers::One => "",
+            Receivers::Both => " x 2",
+            Receivers::Interleaved => " x 2 interleaved",
+        };
+        format!(
+            "{} {} MS/s{what} at {} MHz",
+            identity_name(&self.facts.identity),
+            sdrkit_driver_core::fmt_m(c.rate),
+            sdrkit_driver_core::fmt_m(c.centre)
+        )
+    }
+
+    fn readings(&mut self, results: &mut Results) {
+        let counters = *lock(&self.shared.counters);
+        crate::write_readings(self.board.as_ref(), &self.facts, counters, results);
+    }
+}
+
+/// The receive stream worker: a buffer at a time from the board's receive stream, converted from `Complex<f32>` to
+/// `Cs16` and written into the ring(s).
+pub struct UsrpStream {
+    shared: Arc<RadioShared>,
+    layout: StreamLayout,
+    active: usize,
+    reader: Option<Box<dyn RxRead>>,
+    aux: Option<RingWriter>,
+    pending: [Option<RxBuffer>; 2],
+    last: [Option<(u64, usize)>; 2],
+    pending_gap: bool,
+    pending_seen: usize,
+    ticks_per_sample: u32,
+    bytes: Vec<u8>,
+    scratch: Vec<sdrkit_core::Complex32>,
+}
+
+impl UsrpStream {
+    fn new(
+        board: Arc<dyn Board>,
+        shared: Arc<RadioShared>,
+        config: &RxConfig,
+        active: usize,
+        reader: Box<dyn RxRead>,
+        aux: Option<RingWriter>,
+    ) -> Self {
+        let layout = config.receivers.layout();
+        let ticks_per_sample = board.ticks_per_sample().max(1);
+        UsrpStream {
+            shared,
+            layout,
+            active,
+            reader: Some(reader),
+            aux,
+            pending: [None, None],
+            last: [None, None],
+            pending_gap: false,
+            pending_seen: 0,
+            ticks_per_sample,
+            bytes: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    fn update_stats(&self) {
+        let stats = self.reader.as_ref().map(|r| r.stats()).unwrap_or_default();
+        *lock(&self.shared.counters) = stats;
+    }
+
+    /// Samples missing before `buf` on its channel, from the device timestamps of two consecutive buffers.
+    fn timestamp_missing(&self, ch: usize, buf: &RxBuffer) -> u64 {
+        let Some((ts0, len0)) = self.last[ch] else {
+            return 0;
+        };
+        let Some(ts) = buf.timestamp else {
+            return 0;
+        };
+        let step = u64::from(self.ticks_per_sample);
+        let expected = ts0.saturating_add(len0 as u64 * step);
+        if ts > expected {
+            (ts - expected) / step
+        } else {
+            0
+        }
+    }
+
+    /// Marks `samples` missing before the samples written next: a gap in the ring, counted as radio-side loss.
+    fn report_gap(&mut self, samples: u64, sink: &mut Sink) {
+        if samples == 0 {
+            return;
+        }
+        let ring_samples = match self.layout {
+            StreamLayout::Interleaved(_) => samples.saturating_mul(2),
+            _ => samples,
+        };
+        sink.lost(ring_samples);
+        if let Some(aux) = &mut self.aux {
+            aux.mark_gap(samples);
+        }
+    }
+
+    fn encode_write(&mut self, samples: &[sdrkit_core::Complex32], sink: &mut Sink) {
+        let bytes = &mut self.bytes;
+        bytes.clear();
+        sample::from_iq(SampleType::Cs16, samples, bytes);
+        sink.write(bytes);
+    }
+
+    fn encode_aux(&mut self, samples: &[sdrkit_core::Complex32]) {
+        let bytes = &mut self.bytes;
+        bytes.clear();
+        sample::from_iq(SampleType::Cs16, samples, bytes);
+        if let Some(aux) = &mut self.aux {
+            aux.write(bytes);
+        }
+    }
+
+    /// Consumes the buffer: accounts for a gap before it, then writes its samples in the layout.
+    fn handle_buffer(&mut self, buf: RxBuffer, sink: &mut Sink) {
+        let ch = match buf.channel {
+            Channel::A => 0,
+            Channel::B => 1,
+        };
+        if ch >= self.active {
+            return;
+        }
+        if self.pending_gap {
+            let missing = self.timestamp_missing(ch, &buf);
+            if missing > 0 {
+                self.report_gap(missing, sink);
+                self.pending_gap = false;
+                self.pending_seen = 0;
+            } else {
+                self.pending_seen += 1;
+                if self.pending_seen >= self.active {
+                    self.report_gap(1, sink);
+                    self.pending_gap = false;
+                    self.pending_seen = 0;
+                }
+            }
+        }
+        self.last[ch] = buf.timestamp.map(|t| (t, buf.samples.len()));
+        let layout = self.layout;
+        match layout {
+            StreamLayout::Single => {
+                if ch == 0 {
+                    self.encode_write(&buf.samples, sink);
+                }
+            }
+            StreamLayout::Separate(_) => {
+                if ch == 0 {
+                    self.encode_write(&buf.samples, sink);
+                } else {
+                    self.encode_aux(&buf.samples);
+                }
+            }
+            StreamLayout::Interleaved(_) => {
+                self.pending[ch] = Some(buf);
+                self.pair(sink);
+            }
+        }
+    }
+
+    /// Writes pairs of channel A and channel B samples from `pending` into the one ring, in sample order.
+    fn pair(&mut self, sink: &mut Sink) {
+        let step = u64::from(self.ticks_per_sample.max(1));
+        loop {
+            if self.pending[0].is_none() || self.pending[1].is_none() {
+                return;
+            }
+            let mut a = match self.pending[0].take() {
+                Some(b) => b,
+                None => return,
+            };
+            let mut b = match self.pending[1].take() {
+                Some(b) => b,
+                None => return,
+            };
+            if let (Some(ta), Some(tb)) = (a.timestamp, b.timestamp) {
+                if ta < tb {
+                    let skip = ((tb - ta) / step) as usize;
+                    if skip >= a.samples.len() {
+                        self.pending[1] = Some(b);
+                        return;
+                    }
+                    if skip > 0 {
+                        a.samples.drain(..skip);
+                        a.timestamp = Some(ta + skip as u64 * step);
+                    }
+                } else if tb < ta {
+                    let skip = ((ta - tb) / step) as usize;
+                    if skip >= b.samples.len() {
+                        self.pending[0] = Some(a);
+                        return;
+                    }
+                    if skip > 0 {
+                        b.samples.drain(..skip);
+                        b.timestamp = Some(tb + skip as u64 * step);
+                    }
+                }
+            }
+            let n = a.samples.len().min(b.samples.len());
+            if n == 0 {
+                return;
+            }
+            self.scratch.clear();
+            self.scratch.reserve(2 * n);
+            for k in 0..n {
+                self.scratch.push(a.samples[k]);
+                self.scratch.push(b.samples[k]);
+            }
+            self.bytes.clear();
+            sample::from_iq(SampleType::Cs16, &self.scratch, &mut self.bytes);
+            sink.write(&self.bytes);
+            let mut more = false;
+            if a.samples.len() > n {
+                let tail = a.samples.split_off(n);
+                let ts = a.timestamp.map(|t| t + n as u64 * step);
+                self.pending[0] = Some(RxBuffer {
+                    channel: Channel::A,
+                    timestamp: ts,
+                    samples: tail,
+                });
+                more = true;
+            }
+            if b.samples.len() > n {
+                let tail = b.samples.split_off(n);
+                let ts = b.timestamp.map(|t| t + n as u64 * step);
+                self.pending[1] = Some(RxBuffer {
+                    channel: Channel::B,
+                    timestamp: ts,
+                    samples: tail,
+                });
+                more = true;
+            }
+            if !more {
+                return;
+            }
+        }
+    }
+}
+
+impl RadioStream for UsrpStream {
+    fn run(&mut self, sink: &mut Sink, ctx: &StreamCtx) -> Result<(), DriverError> {
+        loop {
+            if ctx.stopping() || sink.closed() {
+                return Ok(());
+            }
+            let got = self
+                .reader
+                .as_mut()
+                .ok_or(DeviceError::StreamClosed)
+                .and_then(|r| r.recv_timeout(READ_SLICE));
+            self.update_stats();
+            match got {
+                Ok(Some(buf)) => self.handle_buffer(buf, sink),
+                Ok(None) => {}
+                Err(DeviceError::Overflow) => {
+                    self.pending_gap = true;
+                    self.pending_seen = 0;
+                }
+                Err(e) => {
+                    if ctx.stopping() || sink.closed() {
+                        return Ok(());
+                    }
+                    if matches!(e, DeviceError::StreamClosed) {
+                        return Err(DriverError::Net(sdrkit_core::NetError::Closed));
+                    }
+                    return Err(device_error(e));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for UsrpStream {
+    fn drop(&mut self) {
+        if let Some(mut r) = self.reader.take() {
+            r.stop();
+        }
+        if let Some(w) = self.aux.take() {
+            let mut home = lock(&self.shared.aux);
+            if home.is_none() {
+                *home = Some(w);
+            }
+        }
+    }
+}

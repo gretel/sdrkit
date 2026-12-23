@@ -1,0 +1,3 @@
+sdrkit-usb 1
+mode strict
+device 1 3923:7814 bus="1" ports=1 manufacturer="Ettus Research LLC" product="USRP B210" serial="BADC10E" speed=super

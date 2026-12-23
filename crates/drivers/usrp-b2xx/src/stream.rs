@@ -29,6 +29,7 @@ use crate::{Channel, Error};
 use num_complex::Complex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 /// Stream ID of receive samples from radio 0.
 pub const SID_RX0: u32 = 0x0000_00A0;
@@ -578,6 +579,21 @@ impl RxStream {
         self.recv()
     }
 
+    /// Wait up to `timeout` for the next buffer.
+    ///
+    /// Returns `Ok(None)` when no buffer arrived in time. The stream stays open
+    /// and the next call waits again. An error from the stream is returned just
+    /// as [`recv`](Self::recv) returns it, including `Error::Overflow` for each
+    /// discontinuity and `Error::StreamClosed` when the stream has ended.
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<RxBuffer>, Error> {
+        let rx = self.rx.as_ref().ok_or(Error::StreamClosed)?;
+        match rx.recv_timeout(timeout) {
+            Ok(item) => item.map(Some),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::StreamClosed),
+        }
+    }
+
     /// Wait for the next buffer and return only its samples.
     pub fn next(&mut self) -> Result<Vec<Complex<f32>>, Error> {
         self.recv().map(|b| b.samples)
@@ -729,6 +745,39 @@ mod tests {
         let mut samples = Vec::new();
         sc16_to_cf32(&[0x01, 0x00, 0xFE, 0xFF], 1.0, &mut samples);
         assert_eq!(samples, [Complex::new(-2.0, 1.0)]);
+    }
+
+    #[test]
+    fn recv_timeout_returns_none_then_a_buffer_then_the_end() {
+        use crate::stream::RxCounters;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut s = RxStream {
+            rx: Some(rx),
+            overflows: Arc::new(AtomicU64::new(0)),
+            counters: Arc::new(RxCounters::default()),
+            stop: None,
+        };
+        assert!(matches!(
+            s.recv_timeout(Duration::from_millis(2)),
+            Ok(None)
+        ));
+        tx.send(Ok(RxBuffer {
+            channel: Channel::A,
+            timestamp: Some(42),
+            samples: vec![Complex::new(0.25, -0.5)],
+        }))
+        .unwrap();
+        let got = s
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.timestamp, Some(42));
+        assert_eq!(got.samples, [Complex::new(0.25, -0.5)]);
+        drop(tx);
+        assert!(matches!(
+            s.recv_timeout(Duration::from_millis(100)),
+            Err(Error::StreamClosed)
+        ));
     }
 
     #[test]

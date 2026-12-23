@@ -1,0 +1,18 @@
+[package]
+name = "sdrkit-driver-usrp"
+version = "0.5.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "USB driver for the Ettus USRP B2xx family: receive on one or two coherent channels"
+
+[dependencies]
+sdrkit-core = { path = "../../framework/sdrkit-core" }
+sdrkit-driver-core = { path = "../sdrkit-driver-core" }
+sdrkit-driver-usb = { path = "../sdrkit-driver-usb" }
+sdrkit-graph = { path = "../../framework/sdrkit-graph" }
+usrp-b2xx = { path = "../usrp-b2xx" }
+thiserror.workspace = true
+
+[dev-dependencies]
+sdrkit-driver-usb = { path = "../sdrkit-driver-usb", features = ["fake", "nusb"] }

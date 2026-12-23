@@ -2153,6 +2153,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sdrkit-driver-usrp"
+version = "0.5.0"
+dependencies = [
+ "sdrkit-core",
+ "sdrkit-driver-core",
+ "sdrkit-driver-usb",
+ "sdrkit-graph",
+ "thiserror",
+ "usrp-b2xx",
+]
+
+[[package]]
 name = "sdrkit-examples"
 version = "0.1.0"
 dependencies = [

@@ -20,6 +20,8 @@ pub enum GainMode {
     SlowAgc,
     /// Automatic, fast attack: for bursts that start at unknown levels.
     FastAgc,
+    /// Hybrid automatic: the chip changes the gain only when told to.
+    Hybrid,
 }
 
 /// Map a requested RX gain in dB to the gain-table index.
@@ -190,6 +192,7 @@ impl<B: RegisterBus> Ad9361<B> {
             GainMode::Manual => 0x00,
             GainMode::FastAgc => 0x01,
             GainMode::SlowAgc => 0x02,
+            GainMode::Hybrid => 0x03,
         };
         self.write(0x0FA, (current & !(0x03 << shift)) | (bits << shift))?;
         let now = self.read(0x0FA)? & 0x0F;
@@ -299,6 +302,15 @@ mod tests {
     /// Gain mode changes: mode bits per chain in 0x0FA, and the matching
     /// threshold set loaded only when crossing between all-manual and
     /// some-automatic.
+    #[test]
+    fn hybrid_gain_mode_sets_the_mode_bits() {
+        let mut d = dev();
+        d.bus.regs.insert(0x0FA, 0xE0);
+        d.set_gain_mode(Chain::One, GainMode::Hybrid).unwrap();
+        assert_eq!(d.gain_mode(Chain::One), GainMode::Hybrid);
+        assert_eq!(d.bus.writes()[0], (0x0FA, 0xE3));
+    }
+
     #[test]
     fn gain_mode_sequences() {
         use super::super::spi::mock::Op;

@@ -38,4 +38,18 @@ removing the `nusb` and `tokio` dependencies:
 - `transport.rs` gained unit tests over `sdrkit-driver-usb`'s `FakeUsb` scripted bus (vendor control
   in/out, bulk IN with fixed transfer size and short transfers, bulk OUT queue, and error mapping).
 
-Changes made by later tasks of the sdrkit USRP plan are appended to this list.
+## Changes made by later tasks of the sdrkit USRP plan
+
+- `Device::probe_identity(bus, info)` reads the board EEPROM identity (and checks firmware
+  compatibility) without loading the bitstream, so the driver can choose the bitstream by product
+  before opening the device.
+- `RxStream::recv_timeout(timeout)` waits up to `timeout` for the next buffer, returning `Ok(None)`
+  on timeout, so the driver's receive worker can watch for a stop while the stream carries no data.
+- `GainMode` gained `Hybrid` (register 0x0FA mode bits 0x03), for the `hybrid` gain mode setting.
+
+
+## The sdrkit driver crate
+
+`crates/drivers/sdrkit-driver-usrp` (key `usrp`) wraps this crate as an sdrkit USB driver: address
+selection, image resolution, settings, the one- and two-channel receive layouts and the `Complex<f32>`
+to `Cs16` ring worker. `probe_identity` and `RxStream::recv_timeout` above were added for it.

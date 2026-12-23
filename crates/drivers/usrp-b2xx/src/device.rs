@@ -545,6 +545,29 @@ impl Device {
         Self::open_with(bus, &info, &bitstream, options)
     }
 
+    /// Read the board identity without loading the bitstream.
+    ///
+    /// The FX3 firmware answers vendor control requests, so the EEPROM
+    /// identity can be read before the FPGA is configured, to choose the
+    /// bitstream for the board model. The device is opened and released
+    /// again; [`open`](Self::open) repeats the read when it loads the FPGA.
+    pub fn probe_identity(
+        bus: &Arc<dyn UsbBus>,
+        info: &UsbDeviceInfo,
+    ) -> Result<Identity, Error> {
+        let usb = UsbDevice::open(bus, info)?;
+        let firmware_version = fpga::firmware_compat(&usb)?;
+        if firmware_version.0 != fpga::FW_COMPAT_MAJOR {
+            return Err(Error::Firmware(format!(
+                "firmware compatibility {}.{} is not supported (expected major {})",
+                firmware_version.0,
+                firmware_version.1,
+                fpga::FW_COMPAT_MAJOR
+            )));
+        }
+        read_identity(&usb, Product::from_pid(info.vendor_id, info.product_id))
+    }
+
     /// Bring up a device that is already running its firmware.
     pub fn open(
         bus: &Arc<dyn UsbBus>,
