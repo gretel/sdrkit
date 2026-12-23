@@ -3,8 +3,8 @@
 
 use crate::link::{Board, Facts, RxConfig, RxRead, TxFeed};
 use crate::{
-    UsrpDriver, UsrpSetting, UsrpTxSetting, ANTENNA, DC_REMOVAL, GAIN2, GAIN_MODE, GAIN_MODE2,
-    IMAGES, READINGS, RECEIVERS,
+    Receivers, UsrpDriver, UsrpSetting, UsrpTxSetting, ANTENNA, DC_REMOVAL, GAIN2, GAIN_MODE,
+    GAIN_MODE2, IMAGES, READINGS, RECEIVERS,
 };
 use sdrkit_core::{Complex32, Owner, SettingSet, Value, Values};
 use sdrkit_driver_core::form;
@@ -310,6 +310,10 @@ impl FakeBoard {
 
     fn inject_finish_error(&self, e: DeviceError) {
         lock(&self.state).tx_finish_error = Some(e);
+    }
+
+    fn inject_start_error(&self, e: DeviceError) {
+        lock(&self.state).tx_start_error = Some(e);
     }
 
     fn set_finish_delay(&self, d: Duration) {
@@ -1346,7 +1350,7 @@ fn tx_config_defaults_ranges_and_following_rate() {
 
 #[test]
 fn channel_combination_checks_follow_the_crate() {
-    use crate::tx::{check_combination, tx_channels};
+    use crate::tx::{check_combination, half_duplex, tx_channels};
     assert!(check_combination(1, 2).is_err());
     assert!(check_combination(2, 1).is_err());
     let e = check_combination(1, 2).unwrap_err();
@@ -1354,6 +1358,15 @@ fn channel_combination_checks_follow_the_crate() {
     for (rx, tx) in [(0, 1), (1, 0), (1, 1), (2, 0), (0, 2), (2, 2)] {
         assert!(check_combination(rx, tx).is_ok(), "{rx}+{tx}");
     }
+    // Half duplex applies only to the crate's refused sum: one receiver with two transmit channels.
+    let rx = |receivers| RxConfig {
+        receivers,
+        ..RxConfig::default()
+    };
+    assert!(half_duplex(&rx(Receivers::One), 2));
+    assert!(!half_duplex(&rx(Receivers::One), 1));
+    assert!(!half_duplex(&rx(Receivers::Both), 2));
+    assert!(!half_duplex(&rx(Receivers::Interleaved), 2));
     assert_eq!(tx_channels(2), vec![Channel::A, Channel::B]);
     assert_eq!(tx_channels(1), vec![Channel::A]);
 }
@@ -1427,7 +1440,24 @@ fn transmitter_arms_pushes_flushes_disarms_and_refuses_off_air() {
     let before_disarm = board.calls().len();
     tx.disarm();
     assert_eq!(tx.state(), TxState::Disarmed);
-    assert!(board.calls()[before_disarm..].contains(&Call::TxChannels(vec![])));
+    let disarm_calls = &board.calls()[before_disarm..];
+    let disabled = disarm_calls
+        .iter()
+        .position(|c| *c == Call::TxChannels(vec![]))
+        .expect("TX chains disabled on disarm");
+    let port = disarm_calls
+        .iter()
+        .rposition(|c| matches!(c, Call::Port(Channel::A, _)))
+        .expect("receive antenna port restored on disarm");
+    assert_eq!(
+        disarm_calls[port],
+        Call::Port(Channel::A, RxPort::Rx2),
+        "the transmit arm set the shared switch to TX/RX; disarm restores the receive input: {disarm_calls:?}"
+    );
+    assert!(
+        disabled < port,
+        "chains disable before the receive port is restored: {disarm_calls:?}"
+    );
     assert!(tx.stats().transmitting_since.is_none());
     assert!(tx.push(&sample, Duration::ZERO).is_err());
     tx.close();
@@ -1541,7 +1571,8 @@ fn one_channel_board_opens_transmit_on_channel_a_only() {
         &[("rate", Value::Hz(1e6))],
         &[("tx_frequency", Value::Hz(915e6)), ("tx_power", Value::F64(-10.0))],
     );
-    assert!(!tx.capabilities().full_duplex);
+    // One receiver plus one transmit channel is 1 + 1, a valid full-duplex combination.
+    assert!(tx.capabilities().full_duplex);
     tx.arm().unwrap();
     let calls = board.calls();
     assert!(calls.contains(&Call::StartTx(vec![Channel::A])));
@@ -1601,6 +1632,64 @@ fn half_duplex_pauses_receive_and_resumes_after_disarm() {
         .rposition(|c| matches!(c, Call::StartRx(_)))
         .expect("RX started again");
     assert!(disable_at < resume_at, "transmit chains disable before receive resumes: {calls:?}");
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn a_failed_arm_disables_transmit_restores_the_receive_port_and_resumes_receive() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let v = values(&[("rate", Value::Hz(1e6))]);
+    let mut src = open_source(bus, board.clone(), &v);
+    let (w, _r) = ring(1 << 20, SampleType::Cs16);
+    src.start(w).unwrap();
+    wait_for("receive stream open", || lock(&board.state).rx_open);
+    let tv = tx_values(src.as_ref(), &[("tx_frequency", Value::Hz(915e6))]);
+    let mut tx = src.transmitter(&tv).unwrap();
+    assert!(!tx.capabilities().full_duplex, "1 RX + 2 TX is half duplex");
+    // Fail after the chains were enabled: the crate's start_tx enables them before the alignment and status steps.
+    board.inject_start_error(DeviceError::Late);
+    let before = board.calls().len();
+    let e = tx.arm().unwrap_err();
+    assert!(e.to_string().contains("start time"), "{e}");
+    assert_eq!(tx.state(), TxState::Disarmed);
+    wait_for("receive resumed after the failed arm", || {
+        let st = lock(&board.state);
+        st.rx_open && st.calls[before..].iter().any(|c| matches!(c, Call::StartRx(_)))
+    });
+    let calls = board.calls();
+    let arm_calls = &calls[before..];
+    let start_tx = arm_calls
+        .iter()
+        .position(|c| matches!(c, Call::StartTx(_)))
+        .expect("start_tx attempted");
+    let disabled = arm_calls
+        .iter()
+        .position(|c| *c == Call::TxChannels(vec![]))
+        .expect("transmit chains disabled after the failed arm");
+    assert!(start_tx < disabled, "{arm_calls:?}");
+    let port = arm_calls
+        .iter()
+        .rposition(|c| matches!(c, Call::Port(Channel::A, _)))
+        .expect("receive antenna port restored");
+    assert_eq!(arm_calls[port], Call::Port(Channel::A, RxPort::Rx2), "{arm_calls:?}");
+    assert!(
+        disabled < port,
+        "chains disable before the receive port is restored: {arm_calls:?}"
+    );
+    let resume = arm_calls
+        .iter()
+        .rposition(|c| matches!(c, Call::StartRx(_)))
+        .expect("receive stream restarted");
+    assert!(
+        port < resume,
+        "receive resumes only after the chains are off and the port restored: {arm_calls:?}"
+    );
+    // The transmitter is still usable after a failed arm.
+    tx.arm().unwrap();
+    assert_eq!(tx.state(), TxState::Armed);
+    tx.disarm();
     drop(tx);
     src.stop();
 }

@@ -4,9 +4,10 @@
 //! The crate's [`usrp_b2xx::TxStream`] does the framing, timed starts and end-of-burst acknowledgement. A writer thread
 //! feeds it from a bounded sample queue: `push` only waits for room in that queue and for the device's own buffer, never
 //! pacing by host time. Each burst starts at the crate's fixed future lead, `finish` sends the end-of-burst marker, and
-//! `drain` waits for the burst acknowledgement or error report. With one receiver channel (`receivers=one`) the board is
-//! half duplex: `arm` pauses the receive stream (1 RX + 2 TX is not a valid hardware combination) and `disarm` starts it
-//! again.
+//! `drain` waits for the burst acknowledgement or error report. The board is half duplex when the active receive
+//! channels and the transmit channels add up to three (the crate's unsupported combination): a two-channel board with
+//! `receivers=one` pauses the receive stream in `arm` (`1 RX + 2 TX`) and releases it in `disarm`. One receiver with
+//! one transmit channel (`1 + 1`) and two receivers with two transmit channels (`2 + 2`) are full duplex.
 //!
 //! Counters and reports: each underflow report from the crate increments [`TxStats::underruns`] once; `underrun_samples`
 //! stays 0 because the crate reports a gap without its length. A late start counts no underrun. The latest underflow or
@@ -15,7 +16,7 @@
 
 use crate::error::{device_error, UsrpError};
 use crate::link::{
-    identity_name, Board, RadioShared, TxFeed, COMMON_RATES_HZ, MAX_BW_HZ, MAX_FREQ_HZ,
+    identity_name, Board, RadioShared, RxConfig, TxFeed, COMMON_RATES_HZ, MAX_BW_HZ, MAX_FREQ_HZ,
     MAX_RATE_1CH_HZ, MAX_RATE_2CH_HZ, MIN_BW_HZ, MIN_FREQ_HZ, MIN_RATE_HZ,
 };
 use sdrkit_core::publish::field;
@@ -137,6 +138,14 @@ pub(crate) fn tx_channels(channels: usize) -> Vec<Channel> {
     } else {
         vec![Channel::A]
     }
+}
+
+/// The board is half duplex when the active receive channels and the transmit channels add up to three, the one
+/// combination the crate refuses (`rx_active + tx_active == 3`): a two-channel board receiving on one channel while
+/// transmitting on both (`1 + 2`), where `arm` pauses the receive stream. A one-channel board with one receiver
+/// (`1 + 1`) and two receivers with two transmit channels (`2 + 2`) run full duplex.
+pub(crate) fn half_duplex(rx: &RxConfig, tx_channels: usize) -> bool {
+    rx.receivers.layout().count() + tx_channels == 3
 }
 
 /// Refuses a channel combination the hardware cannot run: two channels in one direction with one in the other
@@ -403,6 +412,9 @@ impl Writer {
             let _ = self.finish_feed(feed);
         }
         let _ = self.board.set_tx_channels(&[]);
+        let _ = self
+            .board
+            .set_rx_port(Channel::A, self.shared.rx_config().antenna);
         if self.half_duplex {
             self.shared.gate.release_pause();
         }
@@ -626,8 +638,8 @@ impl UsrpTransmitter {
         let limits = tx_limits(facts.channels);
         let rx_cfg = shared.rx_config();
         let cfg = TxConfig::from_values(values, &limits, rx_cfg.rate)?;
-        let full_duplex = rx_cfg.receivers.two();
         let channels = tx_channels(facts.channels);
+        let full_duplex = !half_duplex(&rx_cfg, channels.len());
         let caps = TxCapabilities {
             name: format!("{} TX", identity_name(&facts.identity)),
             settings: tx_schema(UsrpTxSetting::SETTINGS, &limits),
@@ -736,15 +748,15 @@ impl Transmitter for UsrpTransmitter {
             self.apply_live(&self.cfg, &new).map_err(device_error)?;
         } else {
             self.caps.buffer_samples = packet_samples(new.rate);
-            self.full_duplex = rx_cfg.receivers.two();
+            self.full_duplex = !half_duplex(&rx_cfg, self.channels.len());
             self.caps.full_duplex = self.full_duplex;
         }
         self.cfg = new;
         Ok(())
     }
 
-    /// Applies the transmit settings, pauses a half-duplex receive stream when the layout is `receivers=one`, opens
-    /// the crate's transmit stream on `[A]` or `[A, B]` and starts the writer thread.
+    /// Applies the transmit settings, pauses a half-duplex receive stream when the active receive and transmit
+    /// channels add up to three, opens the crate's transmit stream on `[A]` or `[A, B]` and starts the writer thread.
     fn arm(&mut self) -> Result<(), DriverError> {
         if self.closed() {
             return Err(DriverError::NotNow {
@@ -755,16 +767,16 @@ impl Transmitter for UsrpTransmitter {
             return Ok(());
         }
         let rx_cfg = self.shared.rx_config();
-        self.full_duplex = rx_cfg.receivers.two();
+        let half = half_duplex(&rx_cfg, self.channels.len());
+        self.full_duplex = !half;
         self.caps.full_duplex = self.full_duplex;
-        let paused = !self.full_duplex;
-        if paused {
+        if half {
             self.shared.gate.request_pause();
         }
-        let rx_active = if self.full_duplex {
-            rx_cfg.receivers.layout().count()
-        } else {
+        let rx_active = if half {
             0
+        } else {
+            rx_cfg.receivers.layout().count()
         };
         let started = check_combination(rx_active, self.channels.len())
             .and_then(|()| self.apply_all(&self.cfg).map_err(device_error))
@@ -776,7 +788,13 @@ impl Transmitter for UsrpTransmitter {
         let feed = match started {
             Ok(feed) => feed,
             Err(e) => {
-                if paused {
+                // `start_tx` enables the transmit chains before the time alignment and status polling that can fail;
+                // take the board off air and put the shared antenna switch back before receive is released.
+                let _ = self.board.set_tx_channels(&[]);
+                let _ = self
+                    .board
+                    .set_rx_port(Channel::A, self.shared.rx_config().antenna);
+                if half {
                     self.shared.gate.release_pause();
                 }
                 return Err(e);
@@ -789,7 +807,7 @@ impl Transmitter for UsrpTransmitter {
             shared: self.shared.clone(),
             sh: self.sh.clone(),
             channels: self.channels.clone(),
-            half_duplex: paused,
+            half_duplex: half,
             buffer_samples,
             feed: Some(feed),
             cyclic_gen: 0,
@@ -808,7 +826,10 @@ impl Transmitter for UsrpTransmitter {
             }
             Err(_) => {
                 let _ = self.board.set_tx_channels(&[]);
-                if paused {
+                let _ = self
+                    .board
+                    .set_rx_port(Channel::A, self.shared.rx_config().antenna);
+                if half {
                     self.shared.gate.release_pause();
                 }
                 Err(DriverError::Thread)

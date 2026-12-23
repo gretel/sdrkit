@@ -2,8 +2,9 @@
 //!
 //! It receives one or two coherent channels as signed 16-bit I/Q, up to 61.44 MS/s on one channel and 30.72 MS/s on
 //! two, with live tuning, gain, bandwidth and gain-mode changes. It transmits one output on channel A (channel B is
-//! zero-filled on two-channel boards) as timed bursts with end-of-burst acknowledgement; with two receivers selected
-//! the board is full duplex, with one receiver it is half duplex. The AD9361 transceiver, FPGA and FX3 firmware upload
+//! zero-filled on two-channel boards) as timed bursts with end-of-burst acknowledgement; the board is half duplex
+//! only when the active receive and transmit channels add up to three (a two-channel board with `receivers=one`),
+//! and full duplex otherwise. The AD9361 transceiver, FPGA and FX3 firmware upload
 //! are driven in process by the vendored `usrp_b2xx` crate over the shared USB transport.
 //!
 //! Addresses: `usrp:` (the first board or FX3 bootloader), `usrp:<serial>`, `usrp:#<n>` (the n-th board or bootloader
