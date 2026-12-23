@@ -1811,8 +1811,9 @@ impl TxStream {
         self.inner.tx_cond.notify_all();
     }
 
-    /// Start time of the transmission in sample-clock ticks, if it was
-    /// started at a set time (two-channel streams are).
+    /// Start time of the transmission in sample-clock ticks, if it has
+    /// started. Every stream from [`Device::start_tx`] starts at a set time,
+    /// [`TX_START_LEAD`] in the future.
     pub fn start_time(&self) -> Option<u64> {
         if self.started { self.start } else { None }
     }
@@ -1833,8 +1834,8 @@ impl TxStream {
     /// `Err(Error::Underflow)` is returned: the samples of this call were
     /// still accepted and the stream continues, but there was a gap on
     /// air and, with two channels, the channels may no longer be aligned.
-    /// `Err(Error::Late)` means the timed start of a two-channel stream
-    /// reached the device after its time, and `Err(Error::Protocol)` that
+    /// `Err(Error::Late)` means the timed start of the stream reached the
+    /// device after its time, and `Err(Error::Protocol)` that
     /// the device saw packets out of order; in both cases end the stream.
     pub fn send(&mut self, iq: &[&[Complex<f32>]]) -> Result<(), Error> {
         if iq.len() != self.radios.len() {

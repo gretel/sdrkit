@@ -136,7 +136,9 @@ impl UsbDevice {
         Ok(buf)
     }
 
-    /// Vendor request, host to device. Returns the bytes sent.
+    /// Vendor request, host to device. Returns the bytes sent; the
+    /// synchronous control-out call reports no short count, so this is
+    /// always `data.len()` on success.
     pub fn vendor_out(
         &self,
         request: u8,
@@ -244,16 +246,20 @@ impl BulkIn {
     /// Discard any data the device still has queued on this endpoint by
     /// reading until the endpoint stays idle for `idle`. Gives up after
     /// [`FLUSH_LIMIT`] even if data keeps arriving, so a device that never
-    /// goes quiet cannot stall the caller. In-flight data left over is
-    /// dropped by clearing the halt.
+    /// goes quiet cannot stall the caller. A read error clears the halt to
+    /// recover the endpoint; an idle endpoint is left untouched.
     pub fn flush(&mut self, idle: Duration) {
         let deadline = Instant::now() + FLUSH_LIMIT;
         while Instant::now() < deadline {
-            if self.next(idle).is_err() {
-                break;
+            match self.next(idle) {
+                Ok(_) => {}
+                Err(Error::Timeout(_)) => break,
+                Err(_) => {
+                    let _ = self.clear_halt();
+                    break;
+                }
             }
         }
-        let _ = self.clear_halt();
     }
 
     /// Clear a halt condition on the endpoint and re-queue the transfers;
@@ -326,10 +332,7 @@ impl BulkOut {
                 "bulk OUT transfer longer than the writer buffer",
             ));
         }
-        let buf = self
-            .inner
-            .buffer()
-            .ok_or(Error::Usb(UsbError::Busy))?;
+        let buf = self.inner.buffer().ok_or(Error::Usb(UsbError::Busy))?;
         buf[..data.len()].copy_from_slice(&data);
         self.inner.submit(data.len()).map_err(Error::Usb)?;
         self.reuse(data);
@@ -533,7 +536,7 @@ bout 1 02 0102 -> !stall
     }
 
     #[test]
-    fn bulk_in_flush_discards_data_and_clears_halt() {
+    fn bulk_in_flush_discards_data_without_clearing_a_healthy_endpoint() {
         let (fake, bus) = bus(
             r#"sdrkit-usb 1
 mode strict
@@ -542,6 +545,25 @@ open 1
 claim 1 0
 bulk 1 86 0102
 bulk 1 86 0304
+"#,
+        );
+        let devices = bus.devices().unwrap();
+        let dev = UsbDevice::open(&bus, &devices[0]).unwrap();
+        let mut stream = dev.bulk_in(EP_DATA_IN, 8, 4).unwrap();
+        stream.flush(Duration::from_millis(5));
+        fake.check().unwrap();
+    }
+
+    #[test]
+    fn bulk_in_flush_clears_the_halt_after_a_read_error() {
+        let (fake, bus) = bus(
+            r#"sdrkit-usb 1
+mode strict
+device 1 2500:0020 bus="1" ports=1
+open 1
+claim 1 0
+bulk 1 86 0102
+bulk 1 86 !stall
 halt 1 86
 "#,
         );

@@ -256,12 +256,7 @@ pub fn upload_firmware(dev: &UsbDevice, records: &[DownloadRecord]) -> Result<()
                 let mut addr = *addr;
                 for chunk in data.chunks(MAX_LOAD_CHUNK) {
                     let (value, index) = load_address_fields(addr);
-                    let sent = dev.vendor_out(VREQ_FIRMWARE_LOAD, value, index, chunk, timeout)?;
-                    if sent != chunk.len() {
-                        return Err(Error::Firmware(format!(
-                            "short firmware write at {addr:#010x}"
-                        )));
-                    }
+                    dev.vendor_out(VREQ_FIRMWARE_LOAD, value, index, chunk, timeout)?;
                     addr = addr.wrapping_add(chunk.len() as u32);
                 }
             }

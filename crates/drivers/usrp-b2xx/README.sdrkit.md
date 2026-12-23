@@ -53,6 +53,18 @@ removing the `nusb` and `tokio` dependencies:
   timed bursts on both one- and two-channel boards through `TxStream` and relies on the fixed lead.
 
 
+## Changes made in the minor pass
+
+- `transport.rs`: `BulkIn::flush` clears the halt only after a read error; an idle
+  endpoint (timeout) is left alone instead of having its transfers drained on every
+  flush. The bulk OUT buffer allocation is one line.
+- `transport.rs`: `UsbDevice::vendor_out` documents that the synchronous control-out
+  call reports no short count, so the return value is always `data.len()` on success.
+  The unreachable short-write checks in `boot.rs` (`upload_firmware`) and `fpga.rs`
+  (`load_bitstream`) are removed.
+- `device.rs`: the `TxStream::start_time` and `TxStream::send` docs say every stream
+  from `Device::start_tx` starts at a set time, not only two-channel streams.
+
 ## The sdrkit driver crate
 
 `crates/drivers/sdrkit-driver-usrp` (key `usrp`) wraps this crate as an sdrkit USB driver: address

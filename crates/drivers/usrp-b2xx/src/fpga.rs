@@ -221,10 +221,7 @@ pub fn load_bitstream(dev: &UsbDevice, bitstream: &[u8], force: bool) -> Result<
 
     tracing::info!("loading FPGA bitstream ({} bytes)", bitstream.len());
     for chunk in bitstream.chunks(transfer_size) {
-        let sent = dev.vendor_out(vreq::FPGA_DATA, 0, 0, chunk, Duration::from_secs(5))?;
-        if sent != chunk.len() {
-            return Err(Error::Fpga("short bitstream write".into()));
-        }
+        dev.vendor_out(vreq::FPGA_DATA, 0, 0, chunk, Duration::from_secs(5))?;
     }
 
     wait_for_state(dev, Fx3State::Running, 500, true).map_err(|e| match e {
