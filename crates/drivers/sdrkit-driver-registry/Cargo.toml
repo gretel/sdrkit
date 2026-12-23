@@ -23,6 +23,7 @@ sdrkit-driver-sdrconnect = { path = "../sdrkit-driver-sdrconnect" }
 sdrkit-driver-usb = { path = "../sdrkit-driver-usb" }
 sdrkit-driver-rtlusb = { path = "../sdrkit-driver-rtlusb" }
 sdrkit-driver-hackrf = { path = "../sdrkit-driver-hackrf" }
+sdrkit-driver-usrp = { path = "../sdrkit-driver-usrp" }
 
 [dev-dependencies]
 sdrkit-core = { path = "../../framework/sdrkit-core", features = ["std-net"] }

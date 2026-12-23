@@ -32,7 +32,7 @@ crates/
                                                  one crate per family of stacks
   drivers/    core                               the driver contract, the runner, test signal, file, rtl_tcp, iiod
               usb                                the USB transport: device list, arrivals, control and bulk transfers
-              rtlusb, hackrf                     the radios on a USB port
+              rtlusb, hackrf, usrp                the radios on a USB port
               hpsdr, kiwisdr, openwebrx, rsptcp, sdrconnect, sdrpp, soapyremote, spyserver, tci
               registry                           the list of drivers
   serve/      core                               the hub that feeds network clients from one radio, with slices
@@ -394,8 +394,9 @@ default port, and the engine table `drivers` shows them. `sdrkit_driver_registry
 `sdrkit-driver-usb` is the transport of the USB drivers: the traits `UsbBus`, `UsbDevice`, `BulkIn` and `BulkOut`.
 `platform_bus()` returns the bus of the system through the `nusb` crate (usbfs on Linux and Android, IOKit on macOS,
 WinUSB on Windows); iOS has `NoUsb`, on which every open fails. `FakeUsb` replays a script of USB exchanges, so the
-tests of `rtlusb` and `hackrf` and the tests of the engine run without hardware. The address `usb:rtl:<selector>` or
-`usb:hackrf:<selector>` names a device: empty for the first free one, a serial number, `#<n>` or `@<bus>-<port path>`.
+tests of `rtlusb`, `hackrf` and `usrp` and the tests of the engine run without hardware. The address
+`usb:rtl:<selector>`, `usb:hackrf:<selector>` or `usb:usrp:<selector>` names a device: empty for the first free one, a
+serial number, `#<n>` or `@<bus>-<port path>`.
 The engine lists the attached devices in its table `devices` and raises `device.arrived` and `device.left`. A listing
 opens no device. A driver that flushes the device at a retune marks the samples that it leaves out as a gap made on
 purpose (`Sink::deliberate_gap`): the stacks are told of the gap, and neither the radio nor a session counts it as lost.

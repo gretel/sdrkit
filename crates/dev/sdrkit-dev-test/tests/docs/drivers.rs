@@ -108,6 +108,11 @@ const FACTS: &[Facts] = &[
         connects: "A HackRF One, HackRF Pro, Jawbreaker or rad1o on a USB port of this computer. It transmits.",
         example: "usb:hackrf:",
     },
+    Facts {
+        key: "usrp",
+        connects: "An Ettus USRP B2xx (B200/B210/mini, NI 2900/2901, LibreSDR B220) on a USB port of this computer. It transmits.",
+        example: "usb:usrp:",
+    },
 ];
 
 /// The keys of the drivers that have facts. The test makes sure that this list and the registry agree.
@@ -139,6 +144,7 @@ pub fn transmit_settings(key: &str) -> Vec<SettingDecl> {
         "iiod" => IiodTxSetting::SETTINGS,
         "soapyremote" => SoapyTxSetting::SETTINGS,
         "hackrf" => sdrkit_driver_hackrf::HackrfTxSetting::SETTINGS,
+        "usrp" => sdrkit_driver_usrp::UsrpTxSetting::SETTINGS,
         _ => &[],
     };
     let all: Vec<&dyn sdrkit_core::DeclareSetting> =

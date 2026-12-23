@@ -27,5 +27,6 @@ sdrkit-driver-registry = { path = "../../drivers/sdrkit-driver-registry" }
 sdrkit-driver-usb = { path = "../../drivers/sdrkit-driver-usb" }
 sdrkit-driver-core = { path = "../../drivers/sdrkit-driver-core" }
 sdrkit-driver-soapyremote = { path = "../../drivers/sdrkit-driver-soapyremote" }
-# The transmit settings of the HackRF, for its page.
+# The transmit settings of the HackRF and the USRP, for their pages.
 sdrkit-driver-hackrf = { path = "../../drivers/sdrkit-driver-hackrf" }
+sdrkit-driver-usrp = { path = "../../drivers/sdrkit-driver-usrp" }

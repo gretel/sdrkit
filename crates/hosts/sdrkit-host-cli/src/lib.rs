@@ -156,7 +156,7 @@ enum UsbAction {
     /// Open a USB radio, let it stream, and write every USB exchange as a script file: the control transfers in
     /// order and the bulk data cut short. A script replays on a bus without hardware, for a test or a problem report.
     Record {
-        /// The source: usb:rtl:<selector> or usb:hackrf:<selector>.
+        /// The source: usb:rtl:<selector>, usb:hackrf:<selector> or usb:usrp:<selector>.
         source: String,
         /// The script file to write.
         #[arg(long, value_name = "FILE")]
@@ -212,8 +212,8 @@ enum Command {
     /// Serve the samples of a source to network clients over rtl_tcp and SoapyRemote, until Ctrl-C. Without
     /// `--rtl-tcp` and `--soapy` it listens for rtl_tcp on port 1234 of every interface.
     Serve {
-        /// The source, as <driver>:<address>: usb:rtl:<selector>, usb:hackrf:<selector>, rtl_tcp:<host:port>,
-        /// synth:<stack>, or any driver that `sdrkit drivers` lists.
+        /// The source, as <driver>:<address>: usb:rtl:<selector>, usb:hackrf:<selector>, usb:usrp:<selector>,
+        /// rtl_tcp:<host:port>, synth:<stack>, or any driver that `sdrkit drivers` lists.
         source: String,
         /// Listen for rtl_tcp clients at [host:]port. Without a host: every interface.
         #[arg(long, value_name = "[HOST:]PORT")]

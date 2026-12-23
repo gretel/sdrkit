@@ -85,6 +85,7 @@ which radios can transmit.
 |---|---|
 | RTL-SDR dongle on a USB port of this computer | `usb:rtl:<selector>` |
 | HackRF on a USB port of this computer | `usb:hackrf:<selector>` |
+| Ettus USRP B2xx (B200, B210, mini, NI 2900/2901) on a USB port of this computer | `usb:usrp:<selector>` |
 | PlutoSDR, ANTSDR and other radios with an IIO network daemon | `iiod:<host>` |
 | RTL-SDR through `rtl_tcp` | `rtl_tcp:<host>:<port>` |
 | SDRplay RSP through `rsp_tcp` or SDRconnect | `rsp_tcp:<host>:<port>`, `sdrconnect:<host>:<port>` |
@@ -411,7 +412,7 @@ and needs no change when a stack is added. [docs/stack-interface.md](docs/stack-
 | `crates/svc` | The services: recorder, scanner, memories, message store, watch list, automation, outputs and others |
 | `crates/data` | Band plans by country and region |
 | `crates/stacks` | One crate per family of stacks |
-| `crates/drivers` | `sdrkit-driver-core` (the driver contract, test signal, file, `rtl_tcp`, `iiod`), `sdrkit-driver-usb` (the USB transport), one crate per other driver (among them `rtlusb` and `hackrf` on USB), and the driver list |
+| `crates/drivers` | `sdrkit-driver-core` (the driver contract, test signal, file, `rtl_tcp`, `iiod`), `sdrkit-driver-usb` (the USB transport), one crate per other driver (among them `rtlusb`, `hackrf` and `usrp` on USB), and the driver list |
 | `crates/serve` | The share's side of the network: the hub that feeds the clients, and the `rtl_tcp` and SoapyRemote servers |
 | `crates/hosts` | The engine, the list of stacks and components, the C API, the command-line tool, the terminal application |
 | `crates/dev` | Helpers for tests |

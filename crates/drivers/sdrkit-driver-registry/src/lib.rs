@@ -50,7 +50,8 @@ pub fn all(
     v.push(Box::new(sdrkit_driver_rtlusb::RtlUsbDriver::new(
         usb.clone(),
     )));
-    v.push(Box::new(sdrkit_driver_hackrf::HackrfDriver::new(usb)));
+    v.push(Box::new(sdrkit_driver_hackrf::HackrfDriver::new(usb.clone())));
+    v.push(Box::new(sdrkit_driver_usrp::UsrpDriver::new(usb)));
     v
 }
 
@@ -66,7 +67,7 @@ pub struct UsbFamily {
 }
 
 /// The families of USB radios, in the order of [`all`].
-pub const USB_FAMILIES: [UsbFamily; 2] = [
+pub const USB_FAMILIES: [UsbFamily; 3] = [
     UsbFamily {
         family: "rtl",
         driver: sdrkit_driver_rtlusb::KEY,
@@ -76,6 +77,11 @@ pub const USB_FAMILIES: [UsbFamily; 2] = [
         family: "hackrf",
         driver: "hackrf",
         serial_suffix: true,
+    },
+    UsbFamily {
+        family: "usrp",
+        driver: sdrkit_driver_usrp::KEY,
+        serial_suffix: false,
     },
 ];
 
@@ -128,6 +134,14 @@ pub fn usb_radio(info: &UsbDeviceInfo, all: &[UsbDeviceInfo]) -> Option<UsbRadio
             &USB_FAMILIES[1],
             sdrkit_driver_hackrf::Selector::pinned(info).address(),
             "HackRF",
+        )
+    } else if sdrkit_driver_usrp::is_usrp(info.vendor_id, info.product_id)
+        || sdrkit_driver_usrp::is_bootloader(info.vendor_id, info.product_id)
+    {
+        (
+            &USB_FAMILIES[2],
+            sdrkit_driver_usrp::Selector::pinned(info).address(),
+            "USRP B2xx",
         )
     } else {
         return None;
@@ -184,10 +198,11 @@ mod tests {
             "spyserver",
             "rtlusb",
             "hackrf",
+            "usrp",
         ] {
             assert!(keys.contains(&key), "{key} missing from {keys:?}");
         }
-        assert!(keys.len() >= 4 + 9 + 2, "{keys:?}");
+        assert!(keys.len() >= 4 + 9 + 3, "{keys:?}");
         for d in &list {
             assert!(!d.descriptor().name.is_empty());
             let _ = d.descriptor().decl();
@@ -284,6 +299,7 @@ mod tests {
                 "sdrconnect:192.0.2.1:5454",
                 "rtlusb:",
                 "hackrf:",
+                "usrp:",
             ]
         );
     }
@@ -298,6 +314,7 @@ mod tests {
             "hpsdr1:192.0.2.1:5555/rx2",
             "rtlusb:0001",
             "hackrf:0001",
+            "usrp:0001",
         ] {
             assert!(
                 built.iter().any(|a| a == expected),
@@ -343,9 +360,12 @@ mod tests {
     fn a_usb_address_names_its_family_and_an_attached_device_its_driver() {
         assert_eq!(split_usb("rtl:0001"), Some(("rtlusb", "0001")));
         assert_eq!(split_usb("hackrf:@1-2.3"), Some(("hackrf", "@1-2.3")));
+        assert_eq!(split_usb("usrp:BADC10E"), Some(("usrp", "BADC10E")));
         assert_eq!(split_usb("rtl"), Some(("rtlusb", "")));
+        assert_eq!(split_usb("usrp"), Some(("usrp", "")));
         assert_eq!(split_usb("other:1"), None);
         assert_eq!(usb_family("hackrf").map(|f| f.family), Some("hackrf"));
+        assert_eq!(usb_family("usrp").map(|f| f.family), Some("usrp"));
         assert_eq!(usb_family("rtl_tcp"), None);
         let bus = sdrkit_driver_usb::FakeUsb::from_text(
             "sdrkit-usb 1\n\
@@ -353,7 +373,10 @@ mod tests {
              device 2 0bda:2838 bus=\"1\" ports=4.1 serial=\"0002\"\n\
              device 3 0bda:2838 bus=\"1\" ports=4.2 serial=\"0002\"\n\
              device 4 1d50:6089 bus=\"2\" ports=1 product=\"HackRF One\" serial=\"00000000000000000123ABCD\"\n\
-             device 5 046d:c52b bus=\"2\" ports=2 product=\"Receiver\"\n",
+             device 5 3923:7814 bus=\"3\" ports=1 manufacturer=\"Ettus Research LLC\" product=\"USRP B210\" serial=\"BADC10E\"\n\
+             device 6 04b4:00f3 bus=\"3\" ports=2\n\
+             device 7 2500:0020 bus=\"3\" ports=3 product=\"USRP B200\"\n\
+             device 8 046d:c52b bus=\"2\" ports=2 product=\"Receiver\"\n",
         )
         .unwrap();
         let listed = sdrkit_driver_usb::UsbBus::devices(&bus).unwrap();
@@ -370,16 +393,26 @@ mod tests {
                 Some(("usb:rtl:@1-4.1", "RTL-SDR dongle")),
                 Some(("usb:rtl:@1-4.2", "RTL-SDR dongle")),
                 Some(("usb:hackrf:00000000000000000123abcd", "HackRF One")),
+                Some(("usb:usrp:badc10e", "Ettus Research LLC USRP B210")),
+                // A bootloader has no serial number and is named by its port and the family.
+                Some(("usb:usrp:@3-2", "USRP B2xx")),
+                Some(("usb:usrp:@3-3", "USRP B200")),
                 None,
             ]
         );
         // The address of a listed device splits into its driver and the selector that the driver reads.
-        let r = radios[0].as_ref().unwrap();
-        let rest = r.address.strip_prefix("usb:").unwrap();
-        assert_eq!(
-            split_usb(rest),
-            Some((r.family.driver, r.selector.as_str()))
-        );
+        for (radio, device) in radios.iter().zip(&listed) {
+            let Some(r) = radio else { continue };
+            let rest = r.address.strip_prefix("usb:").unwrap();
+            assert_eq!(
+                split_usb(rest),
+                Some((r.family.driver, r.selector.as_str()))
+            );
+            if r.family.family == "usrp" {
+                assert!(sdrkit_driver_usrp::is_usrp(device.vendor_id, device.product_id)
+                    || sdrkit_driver_usrp::is_bootloader(device.vendor_id, device.product_id));
+            }
+        }
         // Listing opened nothing.
         bus.check().unwrap();
     }

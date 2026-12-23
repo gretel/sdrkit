@@ -549,6 +549,7 @@ Each page lists the settings, results, events and commands of one stack or one d
 | [SDRplay radio (SDRconnect)](drivers/sdrconnect.md) | `sdrconnect` | SDRconnect, the receiver program of SDRplay, through its WebSocket interface. |
 | [RTL-SDR dongle (USB)](drivers/rtlusb.md) | `rtlusb` | An RTL2832U dongle (RTL-SDR) on a USB port of this computer. |
 | [HackRF](drivers/hackrf.md) | `hackrf` | A HackRF One, HackRF Pro, Jawbreaker or rad1o on a USB port of this computer. It transmits. |
+| [USRP B2xx](drivers/usrp.md) | `usrp` | An Ettus USRP B2xx (B200/B210/mini, NI 2900/2901, LibreSDR B220) on a USB port of this computer. It transmits. |
 <!-- generated: end -->
 
 [Packaging on Windows and Linux](packaging.md): build the tools and the C library, lay out an archive and check it.

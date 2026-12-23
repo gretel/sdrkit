@@ -307,11 +307,12 @@ fn a_usb_radio_that_cannot_be_reached_says_why() {
         (Some(Value::Bool(false)), Some(Value::Choice(why.index())))
     );
     assert_eq!(driver_available(&e, "rtlusb").0, Some(Value::Bool(false)));
+    assert_eq!(driver_available(&e, "usrp").0, Some(Value::Bool(false)));
     assert_eq!(
         driver_available(&e, "rtl_tcp"),
         (Some(Value::Bool(true)), None)
     );
-    for address in ["usb:hackrf:", "usb:rtl:", "usb:rtl:0001"] {
+    for address in ["usb:hackrf:", "usb:rtl:", "usb:rtl:0001", "usb:usrp:"] {
         let (driver, selector) = split_address(address);
         let kind = e.find(&format!("driver.{driver}")).unwrap();
         match e.open_radio(driver, selector, &defaults(&e, kind)) {

@@ -1973,6 +1973,7 @@ dependencies = [
  "sdrkit-driver-registry",
  "sdrkit-driver-soapyremote",
  "sdrkit-driver-usb",
+ "sdrkit-driver-usrp",
  "sdrkit-host-catalog",
  "sdrkit-host-engine",
  "serde_json",
@@ -2062,6 +2063,7 @@ dependencies = [
  "sdrkit-driver-spyserver",
  "sdrkit-driver-tci",
  "sdrkit-driver-usb",
+ "sdrkit-driver-usrp",
 ]
 
 [[package]]

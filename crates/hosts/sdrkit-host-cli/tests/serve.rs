@@ -58,6 +58,7 @@ fn bus() -> FakeUsb {
         device 1 0bda:2838 bus=\"1\" ports=3 manufacturer=\"Realtek\" product=\"RTL2838UHIDIR\" serial=\"0001\"\n\
         device 2 1d50:6089 bus=\"2\" ports=1.4 product=\"HackRF One\" serial=\"0000000000000000a1b2c3d4e5f60718\"\n\
         device 3 046d:c52b bus=\"2\" ports=2 product=\"Receiver\"\n\
+        device 4 3923:7814 bus=\"3\" ports=1 manufacturer=\"Ettus Research LLC\" product=\"USRP B210\" serial=\"BADC10E\"\n\
         out 1 40 00 00c8 0610 02 -> !stall\n\
         out 1 40 00 00c6 0610 00 -> !stall\n\
         in 1 c0 00 0120 000a 1 -> 09\n\
@@ -88,13 +89,18 @@ fn devices_lists_the_usb_radios_with_their_addresses() {
         hackrf.contains("HackRF One") && hackrf.contains("2-1.4"),
         "{hackrf}"
     );
+    let usrp = line("usb:usrp:badc10e").unwrap_or_else(|| panic!("no USRP in:\n{out}"));
+    assert!(
+        usrp.contains("usrp") && usrp.contains("Ettus Research LLC USRP B210") && usrp.contains("3-1"),
+        "{usrp}"
+    );
     assert!(!out.contains("Receiver"), "{out}");
     // The JSON form has the same rows.
     let (code, out, err) = sdrkit_on(&["devices", "--json"], bus());
     assert_eq!(code, 0, "{err}");
     let v: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
     assert_eq!(v["table"], "devices");
-    assert_eq!(v["rows"].as_array().map(Vec::len), Some(2));
+    assert_eq!(v["rows"].as_array().map(Vec::len), Some(3));
 }
 
 /// Runs `args` with no USB bus and returns the exit code, the output and the error text.
@@ -135,6 +141,7 @@ fn without_usb_no_device_is_listed_and_the_drivers_say_why() {
     };
     assert!(row("hackrf").contains("No USB access"), "{}", row("hackrf"));
     assert!(row("rtlusb").contains("No USB access"), "{}", row("rtlusb"));
+    assert!(row("usrp").contains("No USB access"), "{}", row("usrp"));
     assert!(
         !row("rtl_tcp").contains("No USB access"),
         "{}",

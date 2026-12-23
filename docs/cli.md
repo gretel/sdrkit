@@ -46,7 +46,7 @@ If you type a name that no owner has, the tool prints the names that exist.
 ## Sources, numbers and settings
 
 A source is `<driver>:<address>`: `synth` (the test signal of the stack, the default), `file:<path>`, `rtl_tcp:<host>:<port>`, `iiod:<host>`, or any driver that `sdrkit drivers` lists.
-A radio on a USB port is `usb:rtl:<selector>` or `usb:hackrf:<selector>`. The selector is empty for the first free device, or a serial number, `#<n>` or `@<bus>-<port path>`. `sdrkit devices` prints the address of each attached device.
+A radio on a USB port is `usb:rtl:<selector>`, `usb:hackrf:<selector>` or `usb:usrp:<selector>`. The selector is empty for the first free device, or a serial number, `#<n>` or `@<bus>-<port path>`. `sdrkit devices` prints the address of each attached device.
 
 `--freq` takes a number in MHz: `--freq 104.9`, `--freq 919.875`. A number of 100000 or more is in Hz. Without `--freq`, the stack runs on its own default.
 `--rate` takes a number with an optional unit: `2.4M`, `250k`, `2400000`. A number without a unit is in Hz. Without `--rate`, the stack runs at its own sample rate.

@@ -2,7 +2,7 @@
 
 This page describes two parts of the engine: the radios that are attached to a USB port of this computer, and the share, which serves the samples of any open radio to clients on the network.
 
-The pages of the two USB drivers list their settings and readings: [RTL-SDR dongle](drivers/rtlusb.md) and [HackRF](drivers/hackrf.md).
+The pages of the three USB drivers list their settings and readings: [RTL-SDR dongle](drivers/rtlusb.md), [HackRF](drivers/hackrf.md) and [USRP B2xx](drivers/usrp.md).
 
 ## USB radios
 
@@ -14,11 +14,12 @@ A USB radio has the address `usb:<family>:<selector>`:
 |---|---|
 | `usb:rtl:` | The first RTL2832U dongle that is free. |
 | `usb:hackrf:` | The first HackRF that is free. |
+| `usb:usrp:` | The first USRP B2xx board or FX3 bootloader that is free. |
 | `usb:rtl:<serial>` | The device with this serial number. A HackRF also takes the last digits of its serial number. |
 | `usb:rtl:#<n>` | The n-th device of its family in the order of the bus, counted from 0. |
 | `usb:rtl:@<bus>-<port path>` | The device at this USB port, for example `usb:rtl:@1-2.3`. |
 
-The addresses `rtlusb:<selector>` and `hackrf:<selector>` name the same radios by the key of their driver.
+The addresses `rtlusb:<selector>`, `hackrf:<selector>` and `usrp:<selector>` name the same radios by the key of their driver.
 
 ### The table of devices
 
@@ -50,7 +51,7 @@ An open that cannot work on this system fails with the error "unavailable" (`SDR
 | `needs_winusb` | Windows has not bound the device to its WinUSB driver. | Bind it once. See "Windows" below. |
 | `not_found` | No attached device matches the address. | Check the cable and the address. `sdrkit devices` lists what is attached. |
 
-The engine table `drivers` has the columns `available` and `unavailable_why`. On a platform without USB access, the two USB kinds are listed with `available` = no and the reason `no_usb_here`.
+The engine table `drivers` has the columns `available` and `unavailable_why`. On a platform without USB access, the three USB kinds are listed with `available` = no and the reason `no_usb_here`.
 
 ### Windows: bind the device to WinUSB
 
@@ -85,7 +86,7 @@ No setup. A device that another program has open shows the state `busy` after an
 
 ### iPhone and iPad
 
-iOS gives an application no access to a USB radio. The two USB kinds are in the table `drivers` with `available` = no and the reason `no_usb_here`, and the table `devices` is empty. On these devices, use a radio that another computer serves: run `sdrkit serve` there and open `rtl_tcp:<host>:<port>` or `soapyremote:<host>` here.
+iOS gives an application no access to a USB radio. The three USB kinds are in the table `drivers` with `available` = no and the reason `no_usb_here`, and the table `devices` is empty. On these devices, use a radio that another computer serves: run `sdrkit serve` there and open `rtl_tcp:<host>:<port>` or `soapyremote:<host>` here.
 
 ### A record of the USB exchanges
 

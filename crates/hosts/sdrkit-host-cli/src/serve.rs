@@ -729,7 +729,7 @@ fn live_screen(
 /// What `usb record` does.
 #[derive(Clone, Debug)]
 pub struct UsbRecord {
-    /// The source: `usb:rtl:<selector>` or `usb:hackrf:<selector>`.
+    /// The source: `usb:rtl:<selector>`, `usb:hackrf:<selector>` or `usb:usrp:<selector>`.
     pub source: String,
     /// The file that gets the script.
     pub out: std::path::PathBuf,

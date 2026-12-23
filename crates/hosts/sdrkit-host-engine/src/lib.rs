@@ -111,7 +111,8 @@ use streams::Streams;
 /// Splits a radio address into the driver key and the driver's own address: `rtl_tcp:10.0.0.5:1234` returns
 /// (`rtl_tcp`, `10.0.0.5:1234`). The URL form `rtl_tcp://10.0.0.5:1234` returns the same. A text with no colon returns
 /// (`address`, `""`). The scheme `usb:` names a family of USB radios and a selector of one device:
-/// `usb:rtl:<selector>` returns the key of the driver of the dongles, `usb:hackrf:<selector>` that of the HackRF.
+/// `usb:rtl:<selector>` returns the key of the driver of the dongles, `usb:hackrf:<selector>` that of the HackRF,
+/// `usb:usrp:<selector>` that of the USRP B2xx.
 ///
 /// ```
 /// use sdrkit_host_engine::split_address;
@@ -120,6 +121,8 @@ use streams::Streams;
 /// assert_eq!(split_address("synth"), ("synth", ""));
 /// assert_eq!(split_address("usb:rtl:00000001"), ("rtlusb", "00000001"));
 /// assert_eq!(split_address("usb:hackrf:"), ("hackrf", ""));
+/// assert_eq!(split_address("usb:usrp:BADC10E"), ("usrp", "BADC10E"));
+/// assert_eq!(split_address("usb:usrp:"), ("usrp", ""));
 /// assert_eq!(split_address("usb:rtl:@1-2.3"), ("rtlusb", "@1-2.3"));
 /// ```
 pub fn split_address(address: &str) -> (&str, &str) {
