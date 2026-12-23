@@ -639,10 +639,13 @@ fn tx_burst_loopback_at_100_mhz() {
     let rate = 1e6;
     let centre = 100e6;
     let offset = 50e3;
-    // The receive input RX2, which the attenuator feeds from the transmit port TX/RX.
+    // The receive input RX2, which the attenuator feeds from the transmit port TX/RX. Both receivers stream so that the
+    // transmitter runs full duplex (two receivers plus two transmit channels); with one receiver the board is half
+    // duplex and pauses the receive stream while the burst plays.
     let mut radio = open_rx(
         &kind,
         &[
+            ("receivers", Value::Choice(1)),
             ("rate", Value::Hz(rate)),
             ("centre_hz", Value::Hz(centre)),
             ("gain", Value::F64(30.0)),
@@ -650,13 +653,14 @@ fn tx_burst_loopback_at_100_mhz() {
             ("antenna", Value::Choice(0)),
         ],
     );
-    let (w, mut r) = ring(RING_CAPACITY, SampleType::Cs16);
-    radio.start(w).expect("start the receiver");
+    let (wa, mut ra) = ring(RING_CAPACITY, SampleType::Cs16);
+    let (wb, _rb) = ring(RING_CAPACITY, SampleType::Cs16);
+    radio.start_streams(vec![wa, wb]).expect("start the receivers");
     // Let the receiver settle before the burst.
-    let _ = capture(&mut r, 0.2, false);
+    let _ = capture(&mut ra, 0.2, false);
     let iq = tone(offset, rate, 0.05, 0.5);
     transmit(&mut radio, centre, rate, -30.0, &iq);
-    let c = capture(&mut r, 0.5, true);
+    let c = capture(&mut ra, 0.5, true);
     radio.poll(0.0, &mut Vec::new());
     let ratio = c.tone_ratio(offset, rate, 500);
     let snr_db = 20.0 * ratio.max(1e-9).log10();

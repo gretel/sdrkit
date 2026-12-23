@@ -86,8 +86,8 @@ when `$UHD_IMAGES_DIR` does not name the images folder.
    full rate with identical timestamps and similar levels (radio 0 −41.9 dBFS,
    radio 1 −42.3 dBFS at 2 MS/s), so the receive paths and the rest of
    two-channel bring-up are fine; only the calibration burst's radio-1 packets
-   are missing. The calibration sends one burst to both radios, so it runs into
-   finding 2 below.
+   are missing. The calibration sends one burst to both radios with the
+   radios' packets interleaved, so it most likely runs into finding 2 below.
 2. **The data-OUT path loses every second burst transfer on this board.**
    Sending repeated single-packet timed bursts from the host gives: burst 0
    acknowledged (`TX_EVENT_BURST_ACK`), burst 1 no report, burst 2 `SEQ_ERROR`
