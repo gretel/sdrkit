@@ -203,10 +203,12 @@ fn control_error(e: UsbError) -> Error {
 
 /// Bulk IN endpoint with a ring of in-flight transfers.
 ///
-/// The wrapped [`sdrkit_driver_usb::BulkIn`] keeps the ring topped up by
-/// itself: every [`next`](Self::next) hands the previous buffer back and
-/// re-submits idle ones. The slice it returns is the actual bytes of one
-/// completed transfer, so a short transfer comes back short.
+/// The wrapped [`sdrkit_driver_usb::BulkIn`] submits its idle buffers on
+/// every [`next`](Self::next). [`clear_halt`](Self::clear_halt) (and so
+/// [`flush`](Self::flush)) drains them, and [`fill`](Self::fill) puts
+/// them back in flight without waiting. The slice `next` returns is the
+/// actual bytes of one completed transfer, so a short transfer comes back
+/// short.
 pub struct BulkIn {
     inner: Box<dyn sdrkit_driver_usb::BulkIn>,
 }
@@ -214,6 +216,17 @@ pub struct BulkIn {
 impl BulkIn {
     fn new(inner: Box<dyn sdrkit_driver_usb::BulkIn>) -> Self {
         Self { inner }
+    }
+
+    /// Put the idle buffers in flight without waiting for a transfer.
+    ///
+    /// The backend submits its idle buffers before it waits, and a zero
+    /// timeout leaves them queued, so this arms the ring ahead of a device
+    /// stream start. A transfer already completed comes back from the
+    /// zero-timeout call and is discarded; callers flush first, so only
+    /// stale data is dropped.
+    pub fn fill(&mut self) {
+        let _ = self.inner.next(Duration::ZERO);
     }
 
     /// Wait for the oldest in-flight transfer and return its data.
@@ -537,6 +550,55 @@ halt 1 86
         let mut stream = dev.bulk_in(EP_DATA_IN, 8, 4).unwrap();
         stream.flush(Duration::from_millis(5));
         fake.check().unwrap();
+    }
+
+    #[test]
+    fn bulk_in_fill_discards_ready_data_without_waiting() {
+        let (fake, bus) = bus(
+            r#"sdrkit-usb 1
+mode strict
+device 1 2500:0020 bus="1" ports=1
+open 1
+claim 1 0
+bulk 1 86 0102
+bulk 1 86 after=20ms 0304
+"#,
+        );
+        let devices = bus.devices().unwrap();
+        let dev = UsbDevice::open(&bus, &devices[0]).unwrap();
+        let mut stream = dev.bulk_in(EP_DATA_IN, 8, 4).unwrap();
+        // The ready transfer is dropped; the delayed one is not consumed
+        // by fill and arrives on the next blocking read.
+        stream.fill();
+        assert_eq!(stream.next(T).unwrap(), [3, 4]);
+        fake.check().unwrap();
+    }
+
+    #[test]
+    fn bulk_in_fill_calls_next_with_a_zero_timeout() {
+        struct Probe(Arc<Mutex<Vec<Duration>>>);
+        impl sdrkit_driver_usb::BulkIn for Probe {
+            fn endpoint(&self) -> u8 {
+                EP_DATA_IN
+            }
+
+            fn transfer_size(&self) -> usize {
+                512
+            }
+
+            fn next(&mut self, timeout: Duration) -> Result<&[u8], UsbError> {
+                self.0.lock().unwrap().push(timeout);
+                Err(UsbError::Timeout)
+            }
+
+            fn clear_halt(&mut self) -> Result<(), UsbError> {
+                Ok(())
+            }
+        }
+        let timeouts = Arc::new(Mutex::new(Vec::new()));
+        let mut stream = BulkIn::new(Box::new(Probe(Arc::clone(&timeouts))));
+        stream.fill();
+        assert_eq!(*timeouts.lock().unwrap(), [Duration::ZERO]);
     }
 
     #[test]

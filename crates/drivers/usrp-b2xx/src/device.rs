@@ -1332,8 +1332,8 @@ impl Device {
                 Some(n) => StreamCommand::NumSamplesAndDone(n as u32),
                 None => StreamCommand::StartContinuous,
             };
-            // Receive transfers are already pending (the USB backend
-            // keeps the ring topped up).
+            // Receive transfers are pending before the stream starts.
+            data_in.fill();
             // The receive path starts a fixed number of ticks after the
             // commanded time; command it early by that much so the first
             // sample is the one taken at the time the caller asked for.
@@ -2252,6 +2252,7 @@ impl Inner {
             Ok(())
         })();
         let run = f64::from(PRIME_SAMPLES + 8) / state.sample_rate.max(1.0);
+        data_in.fill();
         data_in.flush(Duration::from_secs_f64(run) + Duration::from_millis(30));
         *lock(&self.data_in) = Some(data_in);
         result
@@ -2380,6 +2381,7 @@ impl Inner {
             let mut level_difference = |gain1: f64, gain2: f64| -> Result<f64, Error> {
                 state.rfic.set_gain(Direction::Rx, Chain::One, gain1)?;
                 state.rfic.set_gain(Direction::Rx, Chain::Two, gain2)?;
+                data_in.fill();
                 self.issue_start_in(&[true, true], state.tick_rate, ALIGN_RX_LEAD)?;
                 let measured = (|| {
                     let mut power = [0.0f64; 2];
@@ -2548,13 +2550,14 @@ impl Inner {
                     packets.into()
                 })
                 .collect();
-            // Start receiving first, with transfers already pending so the
-            // receive path is serviced from its first packet. The burst
-            // is then queued (it fits in the transfer queue, so queuing
-            // does not wait for the device) and plays at its start time.
             if queues.iter().map(|q| q.len()).sum::<usize>() > DATA_OUT_DEPTH {
                 return Err(Error::Protocol("alignment burst exceeds the transmit queue"));
             }
+            // Start receiving first: pending transfers service the
+            // receive path from its first packet; the burst then follows
+            // and fits in the transfer queue, so queuing does not wait for
+            // the device and it plays at its start time.
+            data_in.fill();
             self.issue_start_in(&[true, true], state.tick_rate, ALIGN_RX_LEAD)?;
             let now = lock(&self.bus).bus.peek64(fpga::SID_RADIO0, rb::TIME_NOW)?;
             let sent = now.saturating_add(clock::seconds_to_ticks(ALIGN_TX_LEAD, state.tick_rate));
