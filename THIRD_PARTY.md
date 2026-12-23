@@ -119,6 +119,36 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
+## usrp-b2xx 0.1.0 (crates/drivers/usrp-b2xx: the USRP B200 / B210 / B200mini driver, vendored from upstream)
+
+The crate is under the MIT licence. Its author is xAIDRA Pty Ltd (Dan Kennedy). It is vendored from
+<https://github.com/xaidra/usrp-b2xx> at commit `3ae254ed62d845627715101a0e87ccd689a1f19d`. The changes sdrkit makes
+to it are listed in `crates/drivers/usrp-b2xx/README.sdrkit.md`.
+
+```
+MIT License
+
+Copyright (c) 2026 xAIDRA Pty Ltd
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## remoteid 0.3.2 (crates/stacks/sdrkit-stack-drones: the trust verdicts of the `remote_id` stack)
 
 The crate is under the MIT licence. Its author is Matthew Busel. sdrkit uses its trust engine (`TrustState`, `Observation`,
