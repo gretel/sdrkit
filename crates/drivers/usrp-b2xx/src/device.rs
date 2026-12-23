@@ -30,11 +30,11 @@ use crate::stream::{
 use crate::transport::{self, BulkIn, BulkOut, UsbDevice};
 use crate::{boot, Channel, Error};
 use num_complex::Complex;
+use sdrkit_driver_usb::{UsbBus, UsbDeviceInfo};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
 
 /// Board model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,6 +398,17 @@ struct State {
     loopback: bool,
 }
 
+/// The transmit endpoint and whether a continuous [`TxStream`] owns it.
+///
+/// A burst ([`Device::transmit`], [`Device::transmit_aligned`]) holds the
+/// mutex for its whole duration; a `TxStream` instead sets `owned` and
+/// releases the mutex, keeping the transmit path to itself until it is
+/// finished or dropped. Either way bursts and streams cannot interleave.
+struct TxPath {
+    out: BulkOut,
+    owned: bool,
+}
+
 struct Inner {
     usb: UsbDevice,
     identity: Identity,
@@ -410,9 +421,9 @@ struct Inner {
     bus: Arc<Mutex<BusState>>,
     state: Mutex<State>,
     data_in: Mutex<Option<BulkIn>>,
-    data_out: Arc<tokio::sync::Mutex<BulkOut>>,
-    // Claimed interfaces, held for the lifetime of the device.
-    _interfaces: Vec<nusb::Interface>,
+    data_out: Mutex<TxPath>,
+    /// Woken when a `TxStream` releases the transmit path.
+    tx_cond: Condvar,
 }
 
 /// An opened and initialized USRP B2xx.
@@ -429,6 +440,8 @@ pub struct Device {
 pub const DEFAULT_SAMPLE_RATE: f64 = 1e6;
 
 const DATA_IN_TRANSFER_LEN: usize = 16384;
+/// Bytes per transmit transfer request; the largest transmit packet fits.
+const DATA_OUT_TRANSFER_LEN: usize = 16384;
 /// In-flight receive transfers at SuperSpeed: 2 MiB, about 8 ms of data at
 /// the highest sample rate.
 const DATA_IN_DEPTH_SS: usize = 128;
@@ -506,40 +519,50 @@ impl Device {
     /// On return the AD9361 is initialized and calibrated, both LOs are
     /// at their defaults (RX 800 MHz, TX 850 MHz), and the sample rate is
     /// [`DEFAULT_SAMPLE_RATE`]. This call blocks for several seconds.
-    pub fn open_first(fx3_fw: &Path, fpga_bin: &Path) -> Result<Self, Error> {
-        Self::open_first_with(fx3_fw, fpga_bin, &OpenOptions::default())
+    pub fn open_first(
+        bus: &Arc<dyn UsbBus>,
+        fx3_fw: &Path,
+        fpga_bin: &Path,
+    ) -> Result<Self, Error> {
+        Self::open_first_with(bus, fx3_fw, fpga_bin, &OpenOptions::default())
     }
 
     /// As [`open_first`](Self::open_first), with explicit options.
     pub fn open_first_with(
+        bus: &Arc<dyn UsbBus>,
         fx3_fw: &Path,
         fpga_bin: &Path,
         options: &OpenOptions,
     ) -> Result<Self, Error> {
-        let info = boot::find_device()?.ok_or(Error::DeviceNotFound)?;
+        let info = boot::find_device(bus)?.ok_or(Error::DeviceNotFound)?;
         let info = if boot::needs_firmware(&info) {
             let firmware = std::fs::read(fx3_fw)?;
-            boot::boot(&info, &firmware)?
+            boot::boot(bus, &info, &firmware)?
         } else {
             info
         };
         let bitstream = std::fs::read(fpga_bin)?;
-        Self::open_with(&info, &bitstream, options)
+        Self::open_with(bus, &info, &bitstream, options)
     }
 
     /// Bring up a device that is already running its firmware.
-    pub fn open(info: &nusb::DeviceInfo, bitstream: &[u8]) -> Result<Self, Error> {
-        Self::open_with(info, bitstream, &OpenOptions::default())
+    pub fn open(
+        bus: &Arc<dyn UsbBus>,
+        info: &UsbDeviceInfo,
+        bitstream: &[u8],
+    ) -> Result<Self, Error> {
+        Self::open_with(bus, info, bitstream, &OpenOptions::default())
     }
 
     /// Bring up a device that is already running its firmware, with
     /// explicit options.
     pub fn open_with(
-        info: &nusb::DeviceInfo,
+        bus: &Arc<dyn UsbBus>,
+        info: &UsbDeviceInfo,
         bitstream: &[u8],
         options: &OpenOptions,
     ) -> Result<Self, Error> {
-        let usb = UsbDevice::open(info)?;
+        let usb = UsbDevice::open(bus, info)?;
 
         let firmware_version = fpga::firmware_compat(&usb)?;
         if firmware_version.0 != fpga::FW_COMPAT_MAJOR {
@@ -551,10 +574,7 @@ impl Device {
             )));
         }
 
-        let identity = read_identity(
-            &usb,
-            Product::from_pid(info.vendor_id(), info.product_id()),
-        )?;
+        let identity = read_identity(&usb, Product::from_pid(info.vendor_id, info.product_id))?;
         tracing::info!(
             "found {:?} rev {} serial {}",
             identity.product,
@@ -567,19 +587,18 @@ impl Device {
 
         // Endpoints. Control packets are small; one USB packet each.
         let max_packet = if usb.is_superspeed() { 1024 } else { 512 };
-        let if_data_out = usb.claim(transport::IFACE_DATA_OUT)?;
-        let if_data_in = usb.claim(transport::IFACE_DATA_IN)?;
-        let if_ctrl_out = usb.claim(transport::IFACE_CTRL_OUT)?;
-        let if_ctrl_in = usb.claim(transport::IFACE_CTRL_IN)?;
+        usb.claim(transport::IFACE_DATA_OUT)?;
+        usb.claim(transport::IFACE_DATA_IN)?;
+        usb.claim(transport::IFACE_CTRL_OUT)?;
+        usb.claim(transport::IFACE_CTRL_IN)?;
 
         let mut bus = SettingsBus::new(
-            BulkOut::new(&if_ctrl_out, transport::EP_CTRL_OUT, CTRL_DEPTH),
-            BulkIn::new(&if_ctrl_in, transport::EP_CTRL_IN, max_packet, CTRL_DEPTH),
+            usb.bulk_out(transport::EP_CTRL_OUT, max_packet, CTRL_DEPTH)?,
+            usb.bulk_in(transport::EP_CTRL_IN, max_packet, CTRL_DEPTH)?,
         );
         bus.flush();
 
-        let mut data_in = BulkIn::new(
-            &if_data_in,
+        let mut data_in = usb.bulk_in(
             transport::EP_DATA_IN,
             DATA_IN_TRANSFER_LEN,
             if usb.is_superspeed() {
@@ -587,9 +606,9 @@ impl Device {
             } else {
                 DATA_IN_DEPTH_HS
             },
-        );
+        )?;
         data_in.flush(Duration::from_millis(20));
-        let data_out = BulkOut::new(&if_data_out, transport::EP_DATA_OUT, DATA_OUT_DEPTH);
+        let data_out = usb.bulk_out(transport::EP_DATA_OUT, DATA_OUT_TRANSFER_LEN, DATA_OUT_DEPTH)?;
 
         // FPGA signature and compatibility number.
         let compat = bus.peek64(fpga::SID_LOCAL, rb::TEST)?;
@@ -697,8 +716,11 @@ impl Device {
                 loopback: false,
             }),
             data_in: Mutex::new(Some(data_in)),
-            data_out: Arc::new(tokio::sync::Mutex::new(data_out)),
-            _interfaces: vec![if_data_out, if_data_in, if_ctrl_out, if_ctrl_in],
+            data_out: Mutex::new(TxPath {
+                out: data_out,
+                owned: false,
+            }),
+            tx_cond: Condvar::new(),
         };
 
         for radio in 0..num_radios {
@@ -1016,12 +1038,16 @@ impl Device {
         if state.rx_running {
             return Err(Error::Busy("time reset while receiving"));
         }
-        // A timed burst in flight was stamped against the current count.
-        let _out = self
+        // A timed burst in flight was stamped against the current count;
+        // a continuous transmit stream owns the path in `owned`.
+        let tx = self
             .inner
             .data_out
             .try_lock()
             .map_err(|_| Error::Busy("time reset while transmitting"))?;
+        if tx.owned {
+            return Err(Error::Busy("time reset while transmitting"));
+        }
         self.inner.load_time(&mut state, 0)
     }
 
@@ -1077,11 +1103,14 @@ impl Device {
         if state.rx_running {
             return Err(Error::Busy("time change while receiving"));
         }
-        let _out = self
+        let tx = self
             .inner
             .data_out
             .try_lock()
             .map_err(|_| Error::Busy("time change while transmitting"))?;
+        if tx.owned {
+            return Err(Error::Busy("time change while transmitting"));
+        }
         if state.time_source == TimeSource::None {
             return Err(Error::InvalidArgument("no time source selected"));
         }
@@ -1303,8 +1332,8 @@ impl Device {
                 Some(n) => StreamCommand::NumSamplesAndDone(n as u32),
                 None => StreamCommand::StartContinuous,
             };
-            // Receive transfers are pending before the stream starts.
-            data_in.fill();
+            // Receive transfers are already pending (the USB backend
+            // keeps the ring topped up).
             // The receive path starts a fixed number of ticks after the
             // commanded time; command it early by that much so the first
             // sample is the one taken at the time the caller asked for.
@@ -1347,7 +1376,7 @@ impl Device {
         };
         drop(state);
 
-        let (tx, rx) = mpsc::channel(RX_QUEUE_BUFFERS);
+        let (tx, rx) = mpsc::sync_channel(RX_QUEUE_BUFFERS);
         let overflows = Arc::new(AtomicU64::new(0));
         let counters = Arc::new(RxCounters::default());
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1393,7 +1422,7 @@ impl Device {
         });
 
         Ok(RxStream {
-            rx,
+            rx: Some(rx),
             overflows,
             counters,
             stop: Some(stop),
@@ -1417,12 +1446,11 @@ impl Device {
     /// The transmit chain of the channel is enabled on first use, which
     /// includes a calibration; see [`set_tx_enabled`](Self::set_tx_enabled).
     ///
-    /// The returned future should be driven to completion: dropping it
-    /// part-way leaves the burst without its end marker. Register traffic
-    /// inside this call (chain enable, status polling) briefly blocks the
-    /// executor thread it runs on.
-    pub async fn transmit(&self, ch: Channel, iq: &[Complex<f32>]) -> Result<(), Error> {
-        self.transmit_bursts(&[(ch, iq)], false).await.map(|_| ())
+    /// The call blocks for the duration of the burst. Register traffic
+    /// inside this call (chain enable, status polling) blocks the calling
+    /// thread.
+    pub fn transmit(&self, ch: Channel, iq: &[Complex<f32>]) -> Result<(), Error> {
+        self.transmit_bursts(&[(ch, iq)], false).map(|_| ())
     }
 
     /// Begin a continuous transmission on one channel, or on two channels
@@ -1431,7 +1459,7 @@ impl Device {
     /// The transmit chains of the given channels are enabled if they are
     /// not already, which includes a calibration and briefly interrupts a
     /// running receive stream. Waits for any burst in progress to finish.
-    pub async fn start_tx(&self, ch: &[Channel]) -> Result<TxStream, Error> {
+    pub fn start_tx(&self, ch: &[Channel]) -> Result<TxStream, Error> {
         let inner = &self.inner;
         if ch.is_empty() {
             return Err(Error::InvalidArgument("no channels given"));
@@ -1444,7 +1472,12 @@ impl Device {
             }
             radios.push(radio);
         }
-        let out = Arc::clone(&inner.data_out).lock_owned().await;
+        // Take ownership of the transmit path; bursts wait for it to be
+        // released when the stream is finished or dropped.
+        let mut guard = lock(&inner.data_out);
+        while guard.owned {
+            guard = inner.tx_cond.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
         let (sample_rate, tick_rate, packet_samples) = {
             let mut state = lock(&inner.state);
             let mut tx = state.tx_enabled;
@@ -1459,16 +1492,17 @@ impl Device {
         };
         {
             // Status reports left by earlier bursts are not this stream's.
-            let mut guard = lock(&inner.bus);
-            let fresh = guard.bus.poll_tx_events(Duration::from_millis(1))?;
-            guard.tx_events.extend(fresh);
-            guard
+            let mut bus_guard = lock(&inner.bus);
+            let fresh = bus_guard.bus.poll_tx_events(Duration::from_millis(1))?;
+            bus_guard.tx_events.extend(fresh);
+            bus_guard
                 .tx_events
                 .retain(|e| !radios.iter().any(|r| tx_data_sid(*r) == e.sid));
         }
+        guard.owned = true;
+        drop(guard);
         Ok(TxStream {
             inner: Arc::clone(inner),
-            out,
             pending: vec![Vec::new(); radios.len()],
             closing: std::collections::VecDeque::new(),
             // Two channels start together at a time chosen when the first
@@ -1499,19 +1533,18 @@ impl Device {
     /// Errors are as for [`transmit`](Self::transmit), plus
     /// `Err(Error::Late)` if the data did not reach the device before the
     /// start time.
-    pub async fn transmit_aligned(
+    pub fn transmit_aligned(
         &self,
         bursts: &[(Channel, &[Complex<f32>])],
     ) -> Result<u64, Error> {
         if bursts.is_empty() || bursts.iter().any(|(_, iq)| iq.is_empty()) {
             return Err(Error::InvalidArgument("empty burst in an aligned transmission"));
         }
-        self.transmit_bursts(bursts, true)
-            .await?
+        self.transmit_bursts(bursts, true)?
             .ok_or(Error::Protocol("no start time for aligned transmission"))
     }
 
-    async fn transmit_bursts(
+    fn transmit_bursts(
         &self,
         bursts: &[(Channel, &[Complex<f32>])],
         timed: bool,
@@ -1540,8 +1573,13 @@ impl Device {
             // happen while holding it, so bursts from concurrent callers
             // reach the device whole and in order, a first-use enable
             // cannot disturb another caller's burst, and each caller sees
-            // its own status reports.
-            let mut out = inner.data_out.lock().await;
+            // its own status reports. A continuous stream holds the path
+            // in `owned` instead; bursts wait for it to be released.
+            let mut tx = lock(&inner.data_out);
+            while tx.owned {
+                tx = inner.tx_cond.wait(tx).unwrap_or_else(|e| e.into_inner());
+            }
+            let out = &mut tx.out;
 
             let (sample_rate, tick_rate) = {
                 let mut state = lock(&inner.state);
@@ -1613,7 +1651,7 @@ impl Device {
                 for queue in &mut queues {
                     if let Some(packet) = queue.pop_front() {
                         sent = true;
-                        result = out.submit(packet).await;
+                        result = out.submit(packet);
                         if result.is_err() {
                             break 'send;
                         }
@@ -1623,7 +1661,7 @@ impl Device {
                     break;
                 }
             }
-            let drained = out.drain().await;
+            let drained = out.drain();
             result.and(drained)?;
 
             // Wait for every end-of-burst report; collect error reports
@@ -1664,7 +1702,7 @@ impl Device {
                     }
                     return Err(Error::Timeout("transmit end-of-burst report"));
                 }
-                tokio::task::yield_now().await;
+                std::thread::yield_now();
             }
             start
         };
@@ -1699,7 +1737,6 @@ impl Device {
 /// resetting the device time is refused. Start reception first.
 pub struct TxStream {
     inner: Arc<Inner>,
-    out: tokio::sync::OwnedMutexGuard<BulkOut>,
     radios: Vec<usize>,
     /// Samples accepted but not yet sent, per channel. At least one
     /// sample is always kept back so the final packet can carry data.
@@ -1720,6 +1757,33 @@ pub struct TxStream {
 }
 
 impl TxStream {
+    /// Lock the transmit endpoint for one submit.
+    fn submit_packet(&mut self, packet: Vec<u8>) -> Result<(), Error> {
+        let mut guard = lock(&self.inner.data_out);
+        guard.out.submit(packet)
+    }
+
+    /// Lock the transmit endpoint and wait for every queued transfer.
+    fn drain_out(&mut self) -> Result<(), Error> {
+        let mut guard = lock(&self.inner.data_out);
+        guard.out.drain()
+    }
+
+    /// Send one closing packet with a bounded wait, for `Drop`.
+    fn send_closing(&mut self, packet: Vec<u8>) -> Result<(), Error> {
+        let mut guard = lock(&self.inner.data_out);
+        guard.out.send(packet, Duration::from_secs(1))
+    }
+
+    /// Give the transmit path back and wake any waiting burst.
+    fn release(&mut self) {
+        {
+            let mut guard = lock(&self.inner.data_out);
+            guard.owned = false;
+        }
+        self.inner.tx_cond.notify_all();
+    }
+
     /// Start time of the transmission in sample-clock ticks, if it was
     /// started at a set time (two-channel streams are).
     pub fn start_time(&self) -> Option<u64> {
@@ -1745,7 +1809,7 @@ impl TxStream {
     /// `Err(Error::Late)` means the timed start of a two-channel stream
     /// reached the device after its time, and `Err(Error::Protocol)` that
     /// the device saw packets out of order; in both cases end the stream.
-    pub async fn send(&mut self, iq: &[&[Complex<f32>]]) -> Result<(), Error> {
+    pub fn send(&mut self, iq: &[&[Complex<f32>]]) -> Result<(), Error> {
         if iq.len() != self.radios.len() {
             return Err(Error::InvalidArgument("one sample slice per channel is required"));
         }
@@ -1755,14 +1819,14 @@ impl TxStream {
         for (pending, x) in self.pending.iter_mut().zip(iq) {
             pending.extend_from_slice(x);
         }
-        self.emit(false).await?;
+        self.emit(false)?;
         self.poll_status()
     }
 
     /// Send everything queued so far except the one sample that is always
     /// kept back, without waiting for a packet to fill.
-    pub async fn flush(&mut self) -> Result<(), Error> {
-        self.emit(true).await?;
+    pub fn flush(&mut self) -> Result<(), Error> {
+        self.emit(true)?;
         self.poll_status()
     }
 
@@ -1770,13 +1834,13 @@ impl TxStream {
     /// burst, and wait for the device to confirm it has played out.
     /// Returns `Err(Error::Underflow)` if an underflow was reported since
     /// the last call.
-    pub async fn finish(mut self) -> Result<(), Error> {
+    pub fn finish(mut self) -> Result<(), Error> {
         if !self.started && self.pending.iter().all(Vec::is_empty) {
             // Nothing was ever sent.
             self.finished = true;
             return Ok(());
         }
-        self.emit(true).await?;
+        self.emit(true)?;
         // The final packet of each channel carries the kept-back sample
         // and the end-of-burst mark. If nothing has gone out yet these
         // are also the first packets and carry the start time.
@@ -1790,12 +1854,12 @@ impl TxStream {
         // The closing packets stay in `closing` until submitted, so that
         // `Drop` can still send them if this call is abandoned here.
         while let Some(packet) = self.closing.front().cloned() {
-            self.out.submit(packet).await?;
+            self.submit_packet(packet)?;
             self.closing.pop_front();
         }
         // From here the burst is closed; `Drop` has nothing left to do.
         self.finished = true;
-        self.out.drain().await?;
+        self.drain_out()?;
 
         let remaining = Duration::from_secs_f64(
             // What can still be waiting to play: the queued transfers
@@ -1834,7 +1898,7 @@ impl TxStream {
                 self.classify(fault)?;
                 return Err(Error::Timeout("transmit end-of-burst report"));
             }
-            tokio::task::yield_now().await;
+            std::thread::yield_now();
         }
         self.classify(fault)
     }
@@ -1887,7 +1951,7 @@ impl TxStream {
     /// Send queued samples as packets, in turn across the channels. Full
     /// packets only unless `all` is set; one sample per channel always
     /// stays queued.
-    async fn emit(&mut self, all: bool) -> Result<(), Error> {
+    fn emit(&mut self, all: bool) -> Result<(), Error> {
         loop {
             let available = self.pending[0].len().saturating_sub(1);
             let header = if !self.started && self.start.is_some() {
@@ -1908,7 +1972,7 @@ impl TxStream {
             self.started = true;
             self.sent += n as u64;
             for packet in packets {
-                self.out.submit(packet).await?;
+                self.submit_packet(packet)?;
             }
         }
     }
@@ -1936,33 +2000,33 @@ impl TxStream {
 
 impl Drop for TxStream {
     fn drop(&mut self) {
-        if self.finished || !self.started {
-            return;
-        }
-        // Dropped without `finish`: close the burst so the transmitter
-        // does not sit waiting for more. One sample per channel is always
-        // queued, so the closing packets carry data.
-        // An abandoned `finish` leaves its closing packets behind.
-        while let Some(packet) = self.closing.pop_front() {
-            if transport::block_on_timeout(self.out.submit(packet), Duration::from_secs(1)).is_none() {
-                return;
+        if !self.finished && self.started {
+            // Dropped without `finish`: close the burst so the transmitter
+            // does not sit waiting for more. One sample per channel is
+            // always queued, so the closing packets carry data.
+            // An abandoned `finish` leaves its closing packets behind.
+            while let Some(packet) = self.closing.pop_front() {
+                if self.send_closing(packet).is_err() {
+                    self.release();
+                    return;
+                }
+            }
+            for i in 0..self.radios.len() {
+                let tail = std::mem::take(&mut self.pending[i]);
+                // More than one packet's worth is only left over after a
+                // failed or cancelled send; the excess is not transmitted.
+                if tail.is_empty() {
+                    // Its closing packet was built by `finish`.
+                    continue;
+                }
+                let n = stream::tx_packet_samples(tail.len().min(self.packet_samples), stream::HEADER_LEN).max(1);
+                let packet = self.packet(i, &tail[..n], true);
+                if self.send_closing(packet).is_err() {
+                    break;
+                }
             }
         }
-        for i in 0..self.radios.len() {
-            let tail = std::mem::take(&mut self.pending[i]);
-            // More than one packet's worth is only left over after a
-            // failed or cancelled send; the excess is not transmitted.
-            if tail.is_empty() {
-                // Its closing packet was built by `finish`.
-                continue;
-            }
-            let n = stream::tx_packet_samples(tail.len().min(self.packet_samples), stream::HEADER_LEN).max(1);
-            let packet = self.packet(i, &tail[..n], true);
-            if transport::block_on_timeout(self.out.submit(packet), Duration::from_secs(1)).is_none() {
-                break;
-            }
-        }
-        let _ = transport::block_on_timeout(self.out.drain(), Duration::from_secs(1));
+        self.release();
     }
 }
 
@@ -2188,7 +2252,6 @@ impl Inner {
             Ok(())
         })();
         let run = f64::from(PRIME_SAMPLES + 8) / state.sample_rate.max(1.0);
-        data_in.fill();
         data_in.flush(Duration::from_secs_f64(run) + Duration::from_millis(30));
         *lock(&self.data_in) = Some(data_in);
         result
@@ -2317,7 +2380,6 @@ impl Inner {
             let mut level_difference = |gain1: f64, gain2: f64| -> Result<f64, Error> {
                 state.rfic.set_gain(Direction::Rx, Chain::One, gain1)?;
                 state.rfic.set_gain(Direction::Rx, Chain::Two, gain2)?;
-                data_in.fill();
                 self.issue_start_in(&[true, true], state.tick_rate, ALIGN_RX_LEAD)?;
                 let measured = (|| {
                     let mut power = [0.0f64; 2];
@@ -2329,7 +2391,7 @@ impl Inner {
                         if Instant::now() >= deadline {
                             return Err(Error::Timeout("channel mapping detection"));
                         }
-                        let buf = match data_in.next_blocking(Duration::from_millis(200)) {
+                        let buf = match data_in.next(Duration::from_millis(200)) {
                             Ok(buf) => buf,
                             Err(Error::Timeout(_)) => continue,
                             Err(e) => return Err(e),
@@ -2369,7 +2431,6 @@ impl Inner {
                             }
                             _ => {}
                         }
-                        data_in.recycle(buf);
                     }
                     let db = |i: usize| 10.0 * (power[i] / count[i] as f64).max(1e-20).log10();
                     Ok(db(1) - db(0))
@@ -2420,10 +2481,14 @@ impl Inner {
     /// running; leaves the streams stopped and the transmit settings as
     /// they were.
     fn calibrate_alignment(&self, state: &mut State, data_in: &mut BulkIn) -> Result<(), Error> {
-        let mut out = self
+        let mut tx = self
             .data_out
             .try_lock()
             .map_err(|_| Error::Busy("transmit in progress during alignment calibration"))?;
+        if tx.owned {
+            return Err(Error::Busy("transmit in progress during alignment calibration"));
+        }
+        let out = &mut tx.out;
 
         let prev_tx = state.tx_enabled;
         let prev_gain = [
@@ -2490,7 +2555,6 @@ impl Inner {
             if queues.iter().map(|q| q.len()).sum::<usize>() > DATA_OUT_DEPTH {
                 return Err(Error::Protocol("alignment burst exceeds the transmit queue"));
             }
-            data_in.fill();
             self.issue_start_in(&[true, true], state.tick_rate, ALIGN_RX_LEAD)?;
             let now = lock(&self.bus).bus.peek64(fpga::SID_RADIO0, rb::TIME_NOW)?;
             let sent = now.saturating_add(clock::seconds_to_ticks(ALIGN_TX_LEAD, state.tick_rate));
@@ -2510,7 +2574,7 @@ impl Inner {
                 for queue in &mut queues {
                     if let Some(packet) = queue.pop_front() {
                         any = true;
-                        transport::block_on(out.submit(packet))?;
+                        out.submit(packet)?;
                     }
                 }
                 if !any {
@@ -2532,7 +2596,7 @@ impl Inner {
                          packets, {other} others, timestamps {span:?}, burst {sent}..{burst_end}"
                     )));
                 }
-                let buf = match data_in.next_blocking(Duration::from_millis(200)) {
+                let buf = match data_in.next(Duration::from_millis(200)) {
                     Ok(buf) => buf,
                     Err(Error::Timeout(_)) => continue,
                     Err(e) => return Err(e),
@@ -2580,16 +2644,15 @@ impl Inner {
                         _ => {}
                     }
                 }
-                data_in.recycle(buf);
             }
-            transport::block_on(out.drain())?;
+            out.drain()?;
             Ok([measured[0].unwrap_or(0), measured[1].unwrap_or(0)])
         })();
 
         // Put everything back, whatever happened, but only once the
         // burst has played out: until then the loopback, attenuation and
         // switch settings are what keep it off the air.
-        let _ = transport::block_on_timeout(out.drain(), Duration::from_secs(2));
+        let _ = out.drain();
         if let Some(done) = burst_done {
             let wait = done.saturating_duration_since(Instant::now());
             if !wait.is_zero() {
@@ -2826,7 +2889,7 @@ struct RxWorker {
     data_in: BulkIn,
     radios: [bool; 2],
     sample_rate: f64,
-    tx: mpsc::Sender<Result<RxBuffer, Error>>,
+    tx: mpsc::SyncSender<Result<RxBuffer, Error>>,
     overflows: Arc<AtomicU64>,
     counters: Arc<RxCounters>,
     stop: Arc<AtomicBool>,
@@ -2868,15 +2931,14 @@ impl RxWorker {
     /// must not be dropped when the queue is full, so this waits for room
     /// (or for the consumer to go away).
     fn fail(&self, error: Error) {
-        let _ = self.tx.blocking_send(Err(error));
+        let _ = self.tx.send(Err(error));
     }
 
     fn run(mut self) {
         while !self.stop.load(Ordering::Acquire) {
-            match self.data_in.next_blocking(Duration::from_millis(100)) {
+            match self.data_in.next(Duration::from_millis(100)) {
                 Ok(buf) => {
                     let flow = self.handle_transfer(&buf);
-                    self.data_in.recycle(buf);
                     match flow {
                         Flow::Continue => {}
                         Flow::Closed | Flow::Finished => break,
@@ -3012,8 +3074,8 @@ impl RxWorker {
         if self.gap_pending {
             match self.tx.try_send(Err(Error::Overflow)) {
                 Ok(()) => self.gap_pending = false,
-                Err(mpsc::error::TrySendError::Full(_)) => return Flow::Continue,
-                Err(mpsc::error::TrySendError::Closed(_)) => return Flow::Closed,
+                Err(mpsc::TrySendError::Full(_)) => return Flow::Continue,
+                Err(mpsc::TrySendError::Disconnected(_)) => return Flow::Closed,
             }
         }
 
@@ -3038,7 +3100,7 @@ impl RxWorker {
         match self.tx.try_send(Ok(buffer)) {
             Ok(()) if finished => Flow::Finished,
             Ok(()) => Flow::Continue,
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Err(mpsc::TrySendError::Full(_)) => {
                 // The consumer is not keeping up; drop this buffer.
                 let counters = Arc::clone(&self.counters);
                 self.note_gap(&counters.queue_drops);
@@ -3048,7 +3110,7 @@ impl RxWorker {
                     Flow::Continue
                 }
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => Flow::Closed,
+            Err(mpsc::TrySendError::Disconnected(_)) => Flow::Closed,
         }
     }
 

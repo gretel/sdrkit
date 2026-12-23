@@ -5,19 +5,16 @@
 //! At sustained multi-megasample rates a single bulk transfer at a time is
 //! not enough: the host controller must always hold several pending IN
 //! requests so the device FIFO never backs up between completions.
-//! [`BulkIn`] keeps a ring of transfers in flight and recycles completed
-//! buffers back into the ring; [`BulkOut`] keeps a pool of reusable
-//! buffers and bounds the number of in-flight OUT transfers.
+//! [`BulkIn`] keeps a ring of transfers in flight; [`BulkOut`] bounds the
+//! number of in-flight OUT transfers. Both are blocking wrappers around
+//! the [`sdrkit_driver_usb`] traits, so nothing here touches an async
+//! runtime.
 
 use crate::Error;
-use nusb::transfer::{
-    Control, ControlType, Queue, Recipient, RequestBuffer, TransferError,
+use sdrkit_driver_usb::{
+    Setup, Speed, UsbBus, UsbDevice as UsbDeviceTrait, UsbDeviceInfo, UsbError,
 };
-use std::future::Future;
-use std::pin::pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Ettus Research vendor ID.
@@ -81,92 +78,40 @@ pub fn is_fx3_bootloader(vid: u16, pid: u16) -> bool {
     vid == VID_CYPRESS && matches!(pid, PID_FX3_ROM | PID_FX3_BOOT)
 }
 
-struct ThreadWaker(Thread);
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-/// Drive a future to completion on the calling thread.
-///
-/// USB transfer futures are completed by the USB backend's own event
-/// thread, so no async runtime is needed to wait for them; this parks the
-/// calling thread until the future is ready. Safe to call from any thread,
-/// including one that is running inside an async runtime (it blocks that
-/// thread for the duration).
-pub fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut fut = pin!(fut);
-    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => return out,
-            Poll::Pending => thread::park(),
-        }
-    }
-}
-
-/// Drive a future on the calling thread until it completes or `timeout`
-/// elapses. Returns `None` on timeout; the future is dropped in that case.
-pub fn block_on_timeout<F: Future>(fut: F, timeout: Duration) -> Option<F::Output> {
-    let deadline = Instant::now() + timeout;
-    let mut fut = pin!(fut);
-    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-            return Some(out);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        thread::park_timeout(deadline - now);
-    }
-}
-
 /// An opened USB device with its vendor-control interface claimed.
-#[derive(Clone)]
+///
+/// The underlying [`UsbDeviceTrait`] methods take `&mut self`, so the
+/// device is held behind a mutex and each call locks it for its duration.
 pub struct UsbDevice {
-    device: nusb::Device,
-    control: nusb::Interface,
-    speed: Option<nusb::Speed>,
+    inner: Mutex<Box<dyn UsbDeviceTrait>>,
+    info: UsbDeviceInfo,
 }
 
 impl UsbDevice {
-    /// Open the device described by `info` and claim the control
+    /// Open the device described by `info` on `bus` and claim the control
     /// interface.
-    pub fn open(info: &nusb::DeviceInfo) -> Result<Self, Error> {
-        let device = info.open()?;
-        let control = device.detach_and_claim_interface(IFACE_CONTROL)?;
+    pub fn open(bus: &Arc<dyn UsbBus>, info: &UsbDeviceInfo) -> Result<Self, Error> {
+        let mut device = bus.open(info.id).map_err(Error::Usb)?;
+        device.claim(IFACE_CONTROL).map_err(Error::Usb)?;
         Ok(Self {
-            device,
-            control,
-            speed: info.speed(),
+            inner: Mutex::new(device),
+            info: info.clone(),
         })
     }
 
-    /// Negotiated bus speed, if the platform reports it.
-    pub fn speed(&self) -> Option<nusb::Speed> {
-        self.speed
+    /// Negotiated bus speed, as reported by the bus listing.
+    pub fn speed(&self) -> Speed {
+        self.info.speed
     }
 
     /// True when the link runs at SuperSpeed or faster.
     pub fn is_superspeed(&self) -> bool {
-        matches!(
-            self.speed,
-            Some(nusb::Speed::Super) | Some(nusb::Speed::SuperPlus)
-        )
+        matches!(self.info.speed, Speed::Super | Speed::SuperPlus)
     }
 
     /// Claim another interface of the device.
-    pub fn claim(&self, interface: u8) -> Result<nusb::Interface, Error> {
-        Ok(self.device.detach_and_claim_interface(interface)?)
+    pub fn claim(&self, interface: u8) -> Result<(), Error> {
+        self.lock().claim(interface).map_err(Error::Usb)
     }
 
     /// Vendor request, device to host. Returns the bytes received.
@@ -180,15 +125,9 @@ impl UsbDevice {
     ) -> Result<Vec<u8>, Error> {
         let mut buf = vec![0u8; length];
         let n = self
-            .control
-            .control_in_blocking(
-                Control {
-                    control_type: ControlType::Vendor,
-                    recipient: Recipient::Device,
-                    request,
-                    value,
-                    index,
-                },
+            .lock()
+            .control_in(
+                Setup::vendor(request, value, index).input(),
                 &mut buf,
                 timeout,
             )
@@ -206,165 +145,126 @@ impl UsbDevice {
         data: &[u8],
         timeout: Duration,
     ) -> Result<usize, Error> {
-        self.control
-            .control_out_blocking(
-                Control {
-                    control_type: ControlType::Vendor,
-                    recipient: Recipient::Device,
-                    request,
-                    value,
-                    index,
-                },
+        self.lock()
+            .control_out(
+                Setup::vendor(request, value, index).output(),
                 data,
                 timeout,
             )
-            .map_err(control_error)
+            .map_err(control_error)?;
+        Ok(data.len())
+    }
+
+    /// Start a bulk IN stream on `endpoint` with `queued` transfers of
+    /// `transfer_size` bytes in flight.
+    pub fn bulk_in(
+        &self,
+        endpoint: u8,
+        transfer_size: usize,
+        queued: usize,
+    ) -> Result<BulkIn, Error> {
+        let inner = self
+            .lock()
+            .bulk_in(endpoint, transfer_size, queued)
+            .map_err(Error::Usb)?;
+        Ok(BulkIn::new(inner))
+    }
+
+    /// Start a queued bulk OUT writer on `endpoint` with `queued` buffers
+    /// of `transfer_size` bytes.
+    pub fn bulk_out(
+        &self,
+        endpoint: u8,
+        transfer_size: usize,
+        queued: usize,
+    ) -> Result<BulkOut, Error> {
+        let inner = self
+            .lock()
+            .bulk_out_queue(endpoint, transfer_size, queued)
+            .map_err(Error::Usb)?;
+        Ok(BulkOut::new(inner, queued))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Box<dyn UsbDeviceTrait>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
 /// A blocking control transfer that times out is cancelled by the host;
 /// report that as a timeout.
-fn control_error(e: TransferError) -> Error {
+fn control_error(e: UsbError) -> Error {
     match e {
-        TransferError::Cancelled => Error::Timeout("control transfer"),
-        other => Error::Transfer(other),
+        UsbError::Timeout => Error::Timeout("control transfer"),
+        other => Error::Usb(other),
     }
 }
 
 /// Bulk IN endpoint with a ring of in-flight transfers.
+///
+/// The wrapped [`sdrkit_driver_usb::BulkIn`] keeps the ring topped up by
+/// itself: every [`next`](Self::next) hands the previous buffer back and
+/// re-submits idle ones. The slice it returns is the actual bytes of one
+/// completed transfer, so a short transfer comes back short.
 pub struct BulkIn {
-    queue: Queue<RequestBuffer>,
-    transfer_len: usize,
-    depth: usize,
-    spare: Vec<Vec<u8>>,
+    inner: Box<dyn sdrkit_driver_usb::BulkIn>,
 }
 
 impl BulkIn {
-    /// Create a reader on `endpoint`. `transfer_len` is the size of each
-    /// transfer request and should be a multiple of the endpoint's maximum
-    /// packet size; `depth` is the number of transfers kept in flight.
-    pub fn new(interface: &nusb::Interface, endpoint: u8, transfer_len: usize, depth: usize) -> Self {
-        Self {
-            queue: interface.bulk_in_queue(endpoint),
-            transfer_len,
-            depth: depth.max(1),
-            spare: Vec::new(),
-        }
+    fn new(inner: Box<dyn sdrkit_driver_usb::BulkIn>) -> Self {
+        Self { inner }
     }
 
-    /// Size in bytes of each transfer request.
-    pub fn transfer_len(&self) -> usize {
-        self.transfer_len
-    }
-
-    /// Number of transfers currently in flight.
-    pub fn pending(&self) -> usize {
-        self.queue.pending()
-    }
-
-    /// Top the ring up to its configured depth, reusing returned buffers
-    /// where available.
-    pub fn fill(&mut self) {
-        while self.queue.pending() < self.depth {
-            let req = match self.spare.pop() {
-                Some(buf) => RequestBuffer::reuse(buf, self.transfer_len),
-                None => RequestBuffer::new(self.transfer_len),
-            };
-            self.queue.submit(req);
-        }
-    }
-
-    /// Hand a buffer obtained from [`next`](Self::next) back for reuse.
-    pub fn recycle(&mut self, buf: Vec<u8>) {
-        if self.spare.len() < self.depth {
-            self.spare.push(buf);
-        }
-    }
-
-    /// Wait for the oldest in-flight transfer and return its data. The
-    /// ring is topped up before waiting.
-    pub async fn next(&mut self) -> Result<Vec<u8>, Error> {
-        self.fill();
-        let completion = self.queue.next_complete().await;
-        match completion.status {
-            Ok(()) => Ok(completion.data),
-            Err(e) => {
-                self.recycle(completion.data);
-                Err(Error::Transfer(e))
-            }
-        }
-    }
-
-    /// Blocking variant of [`next`](Self::next) with a timeout. On timeout
-    /// the in-flight transfers stay queued.
-    pub fn next_blocking(&mut self, timeout: Duration) -> Result<Vec<u8>, Error> {
-        match block_on_timeout(self.next(), timeout) {
-            Some(result) => result,
-            None => Err(Error::Timeout("bulk IN transfer")),
-        }
-    }
-
-    /// Cancel all in-flight transfers and wait for them to be returned.
-    pub fn cancel(&mut self) {
-        self.queue.cancel_all();
-        while self.queue.pending() > 0 {
-            match block_on_timeout(self.queue.next_complete(), Duration::from_secs(1)) {
-                Some(completion) => self.recycle(completion.data),
-                None => break,
-            }
+    /// Wait for the oldest in-flight transfer and return its data.
+    ///
+    /// On timeout the in-flight transfers stay queued, so no data is lost
+    /// by a short timeout.
+    pub fn next(&mut self, timeout: Duration) -> Result<Vec<u8>, Error> {
+        match self.inner.next(timeout) {
+            Ok(data) => Ok(data.to_vec()),
+            Err(UsbError::Timeout) => Err(Error::Timeout("bulk IN transfer")),
+            Err(e) => Err(Error::Usb(e)),
         }
     }
 
     /// Discard any data the device still has queued on this endpoint by
     /// reading until the endpoint stays idle for `idle`. Gives up after
     /// [`FLUSH_LIMIT`] even if data keeps arriving, so a device that never
-    /// goes quiet cannot stall the caller.
+    /// goes quiet cannot stall the caller. In-flight data left over is
+    /// dropped by clearing the halt.
     pub fn flush(&mut self, idle: Duration) {
         let deadline = Instant::now() + FLUSH_LIMIT;
         while Instant::now() < deadline {
-            match self.next_blocking(idle) {
-                Ok(buf) => self.recycle(buf),
-                Err(_) => break,
+            if self.next(idle).is_err() {
+                break;
             }
         }
-        self.cancel();
+        let _ = self.clear_halt();
     }
 
-    /// Clear a halt condition on the endpoint. No transfers may be pending.
+    /// Clear a halt condition on the endpoint and re-queue the transfers;
+    /// data in flight is lost.
     pub fn clear_halt(&mut self) -> Result<(), Error> {
-        self.cancel();
-        Ok(self.queue.clear_halt()?)
-    }
-}
-
-impl Drop for BulkIn {
-    fn drop(&mut self) {
-        self.cancel();
+        self.inner.clear_halt().map_err(Error::Usb)
     }
 }
 
 /// Bulk OUT endpoint with a bounded number of in-flight transfers and a
 /// pool of reusable buffers.
 pub struct BulkOut {
-    queue: Queue<Vec<u8>>,
+    inner: Box<dyn sdrkit_driver_usb::BulkOut>,
     depth: usize,
     spare: Vec<Vec<u8>>,
 }
 
 impl BulkOut {
-    /// Create a writer on `endpoint` allowing up to `depth` transfers in
-    /// flight.
-    pub fn new(interface: &nusb::Interface, endpoint: u8, depth: usize) -> Self {
+    fn new(inner: Box<dyn sdrkit_driver_usb::BulkOut>, depth: usize) -> Self {
         Self {
-            queue: interface.bulk_out_queue(endpoint),
+            inner,
             depth: depth.max(1),
             spare: Vec::new(),
         }
-    }
-
-    /// Number of transfers currently in flight.
-    pub fn pending(&self) -> usize {
-        self.queue.pending()
     }
 
     /// Take an empty buffer from the pool.
@@ -374,76 +274,113 @@ impl BulkOut {
         buf
     }
 
-    /// Wait for the oldest in-flight transfer to complete and return its
-    /// buffer to the pool.
-    async fn reap(&mut self) -> Result<(), Error> {
-        let completion = self.queue.next_complete().await;
-        let status = completion.status;
+    /// Hand a buffer back to the pool.
+    fn reuse(&mut self, buf: Vec<u8>) {
         if self.spare.len() < self.depth {
-            self.spare.push(completion.data.reuse());
+            self.spare.push(buf);
         }
-        status.map_err(Error::Transfer)
     }
 
     /// Queue one transfer. Waits for a slot if `depth` transfers are
-    /// already in flight.
-    pub async fn submit(&mut self, data: Vec<u8>) -> Result<(), Error> {
-        while self.queue.pending() >= self.depth {
-            self.reap().await?;
+    /// already in flight. The data is copied into one of the writer's
+    /// buffers; the caller's buffer is returned to the pool.
+    pub fn submit(&mut self, data: Vec<u8>) -> Result<(), Error> {
+        self.submit_inner(data, None)
+    }
+
+    fn submit_inner(&mut self, data: Vec<u8>, deadline: Option<Instant>) -> Result<(), Error> {
+        while self.inner.in_flight() >= self.depth {
+            let left = match deadline {
+                Some(d) => {
+                    let l = d.saturating_duration_since(Instant::now());
+                    if l.is_zero() {
+                        return Err(Error::Timeout("bulk OUT transfer"));
+                    }
+                    l
+                }
+                None => Duration::from_secs(1),
+            };
+            match self.inner.completed(left) {
+                None => break,
+                Some(Ok(_)) => {}
+                // Still in flight; wait again for the next completion.
+                Some(Err(UsbError::Timeout)) => {}
+                Some(Err(e)) => return Err(Error::Usb(e)),
+            }
         }
-        self.queue.submit(data);
+        if data.len() > self.inner.transfer_size() {
+            return Err(Error::InvalidArgument(
+                "bulk OUT transfer longer than the writer buffer",
+            ));
+        }
+        let buf = self
+            .inner
+            .buffer()
+            .ok_or(Error::Usb(UsbError::Busy))?;
+        buf[..data.len()].copy_from_slice(&data);
+        self.inner.submit(data.len()).map_err(Error::Usb)?;
+        self.reuse(data);
         Ok(())
     }
 
     /// Wait until every queued transfer has completed.
-    pub async fn drain(&mut self) -> Result<(), Error> {
+    pub fn drain(&mut self) -> Result<(), Error> {
+        self.drain_inner(None)
+    }
+
+    fn drain_inner(&mut self, deadline: Option<Instant>) -> Result<(), Error> {
         let mut result = Ok(());
-        while self.queue.pending() > 0 {
-            if let Err(e) = self.reap().await {
-                result = Err(e);
+        while self.inner.in_flight() > 0 {
+            let left = match deadline {
+                Some(d) => {
+                    let l = d.saturating_duration_since(Instant::now());
+                    if l.is_zero() {
+                        return Err(Error::Timeout("bulk OUT transfer"));
+                    }
+                    l
+                }
+                None => Duration::from_secs(1),
+            };
+            match self.inner.completed(left) {
+                None => break,
+                Some(Ok(_)) => {}
+                // Still in flight; wait again for the next completion.
+                Some(Err(UsbError::Timeout)) => {}
+                Some(Err(e)) => result = Err(Error::Usb(e)),
             }
         }
         result
     }
 
-    /// Send one transfer and wait for it, with a timeout.
-    pub fn send_blocking(&mut self, data: Vec<u8>, timeout: Duration) -> Result<(), Error> {
-        let sent = block_on_timeout(
-            async {
-                self.submit(data).await?;
-                self.drain().await
-            },
-            timeout,
-        );
-        match sent {
-            Some(result) => result,
-            None => {
+    /// Send one transfer and wait for it, with a timeout. On timeout the
+    /// in-flight transfers are cancelled.
+    pub fn send(&mut self, data: Vec<u8>, timeout: Duration) -> Result<(), Error> {
+        let deadline = Instant::now() + timeout;
+        let result = self
+            .submit_inner(data, Some(deadline))
+            .and_then(|()| self.drain_inner(Some(deadline)));
+        match result {
+            Err(Error::Timeout(_)) => {
                 self.cancel();
                 Err(Error::Timeout("bulk OUT transfer"))
             }
+            other => other,
         }
     }
 
-    /// Cancel all in-flight transfers and wait for them to be returned.
+    /// Cancel all in-flight transfers and return their buffers to the
+    /// pool.
     pub fn cancel(&mut self) {
-        self.queue.cancel_all();
-        while self.queue.pending() > 0 {
-            if block_on_timeout(self.reap(), Duration::from_secs(1)).is_none() {
-                break;
-            }
-        }
-    }
-}
-
-impl Drop for BulkOut {
-    fn drop(&mut self) {
-        self.cancel();
+        self.inner.cancel();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sdrkit_driver_usb::fake::FakeUsb;
+
+    const T: Duration = Duration::from_millis(100);
 
     #[test]
     fn id_classification() {
@@ -457,24 +394,168 @@ mod tests {
         assert!(!is_fx3_bootloader(0x2500, 0x0020));
     }
 
-    #[test]
-    fn block_on_runs_ready_and_woken_futures() {
-        assert_eq!(block_on(async { 7 }), 7);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let t = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
-            tx.send(42u32).unwrap();
-        });
-        assert_eq!(block_on(rx).unwrap(), 42);
-        t.join().unwrap();
+    fn bus(text: &str) -> (FakeUsb, Arc<dyn UsbBus>) {
+        let fake = FakeUsb::from_text(text).unwrap();
+        let bus: Arc<dyn UsbBus> = Arc::new(fake.clone());
+        (fake, bus)
     }
 
     #[test]
-    fn block_on_timeout_expires() {
-        let (_tx, rx) = tokio::sync::oneshot::channel::<u8>();
-        let start = Instant::now();
-        assert!(block_on_timeout(rx, Duration::from_millis(30)).is_none());
-        assert!(start.elapsed() >= Duration::from_millis(30));
-        assert_eq!(block_on_timeout(async { 1 }, Duration::from_millis(30)), Some(1));
+    fn vendor_control_transfers_follow_the_script() {
+        let (fake, bus) = bus(
+            r#"sdrkit-usb 1
+mode strict
+device 1 2500:0020 bus="1" ports=1 speed=super product="B200"
+open 1
+claim 1 0
+in 1 c0 a0 0000 0000 4 -> deadbeef
+out 1 40 a1 0001 0002 0102
+"#,
+        );
+        let devices = bus.devices().unwrap();
+        assert!(devices[0].speed == Speed::Super);
+        let dev = UsbDevice::open(&bus, &devices[0]).unwrap();
+        assert!(dev.is_superspeed());
+        assert_eq!(dev.speed(), Speed::Super);
+        assert_eq!(
+            dev.vendor_in(0xa0, 0, 0, 4, T).unwrap(),
+            [0xde, 0xad, 0xbe, 0xef]
+        );
+        assert_eq!(dev.vendor_out(0xa1, 1, 2, &[1, 2], T).unwrap(), 2);
+        fake.check().unwrap();
+    }
+
+    #[test]
+    fn bulk_in_returns_fixed_and_short_transfers() {
+        let (fake, bus) = bus(
+            r#"sdrkit-usb 1
+mode strict
+device 1 2500:0020 bus="1" ports=1
+open 1
+claim 1 0
+bulk 1 86 0001020304050607
+bulk 1 86 0809
+"#,
+        );
+        let devices = bus.devices().unwrap();
+        let dev = UsbDevice::open(&bus, &devices[0]).unwrap();
+        let mut stream = dev.bulk_in(EP_DATA_IN, 8, 4).unwrap();
+        // A full transfer, then a short one.
+        assert_eq!(stream.next(T).unwrap(), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(stream.next(T).unwrap(), [8, 9]);
+        // No more data: a short timeout leaves the queue intact.
+        assert!(matches!(
+            stream.next(Duration::from_millis(5)),
+            Err(Error::Timeout("bulk IN transfer"))
+        ));
+        fake.check().unwrap();
+    }
+
+    #[test]
+    fn bulk_in_errors_map_to_driver_errors() {
+        let (fake, bus) = bus(
+            r#"sdrkit-usb 1
+mode strict
+device 1 2500:0020 bus="1" ports=1
+open 1
+claim 1 0
+bulk 1 86 !stall
+halt 1 86
+bulk 1 86 !unplug
+"#,
+        );
+        let devices = bus.devices().unwrap();
+        let dev = UsbDevice::open(&bus, &devices[0]).unwrap();
+        let mut stream = dev.bulk_in(EP_DATA_IN, 8, 4).unwrap();
+        assert!(matches!(stream.next(T), Err(Error::Usb(UsbError::Stall))));
+        stream.clear_halt().unwrap();
+        assert!(matches!(
+            stream.next(T),
+            Err(Error::Usb(UsbError::Unplugged))
+        ));
+        fake.check().unwrap();
+    }
+
+    #[test]
+    fn bulk_out_queue_honours_depth() {
+        let (fake, bus) = bus(
+            r#"sdrkit-usb 1
+mode strict
+device 1 2500:0020 bus="1" ports=1
+open 1
+claim 1 0
+bout 1 02 01020304 -> 4
+bout 1 02 0506 -> 2
+bout 1 02 0708 -> 2
+"#,
+        );
+        let devices = bus.devices().unwrap();
+        let dev = UsbDevice::open(&bus, &devices[0]).unwrap();
+        // Two transfers can be in flight; a third waits for the first.
+        let mut out = dev.bulk_out(EP_DATA_OUT, 4, 2).unwrap();
+        out.submit(vec![1, 2, 3, 4]).unwrap();
+        out.submit(vec![5, 6]).unwrap();
+        out.submit(vec![7, 8]).unwrap();
+        out.drain().unwrap();
+        fake.check().unwrap();
+    }
+
+    #[test]
+    fn bulk_out_errors_map_to_driver_errors() {
+        let (fake, bus) = bus(
+            r#"sdrkit-usb 1
+mode strict
+device 1 2500:0020 bus="1" ports=1
+open 1
+claim 1 0
+bout 1 02 0102 -> !stall
+"#,
+        );
+        let devices = bus.devices().unwrap();
+        let dev = UsbDevice::open(&bus, &devices[0]).unwrap();
+        let mut out = dev.bulk_out(EP_DATA_OUT, 4, 2).unwrap();
+        out.submit(vec![1, 2]).unwrap();
+        assert!(matches!(out.drain(), Err(Error::Usb(UsbError::Stall))));
+        fake.check().unwrap();
+    }
+
+    #[test]
+    fn bulk_in_flush_discards_data_and_clears_halt() {
+        let (fake, bus) = bus(
+            r#"sdrkit-usb 1
+mode strict
+device 1 2500:0020 bus="1" ports=1
+open 1
+claim 1 0
+bulk 1 86 0102
+bulk 1 86 0304
+halt 1 86
+"#,
+        );
+        let devices = bus.devices().unwrap();
+        let dev = UsbDevice::open(&bus, &devices[0]).unwrap();
+        let mut stream = dev.bulk_in(EP_DATA_IN, 8, 4).unwrap();
+        stream.flush(Duration::from_millis(5));
+        fake.check().unwrap();
+    }
+
+    #[test]
+    fn bulk_out_send_round_trips_one_transfer() {
+        let (fake, bus) = bus(
+            r#"sdrkit-usb 1
+mode strict
+device 1 2500:0020 bus="1" ports=1
+open 1
+claim 1 0
+bout 1 04 0102
+"#,
+        );
+        let devices = bus.devices().unwrap();
+        let dev = UsbDevice::open(&bus, &devices[0]).unwrap();
+        let mut out = dev.bulk_out(EP_CTRL_OUT, 512, 4).unwrap();
+        let mut buf = out.buffer();
+        buf.extend_from_slice(&[1, 2]);
+        out.send(buf, T).unwrap();
+        fake.check().unwrap();
     }
 }

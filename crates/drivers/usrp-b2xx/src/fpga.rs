@@ -519,7 +519,7 @@ impl SettingsBus {
 
         let mut buf = self.out.buffer();
         buf.extend_from_slice(&build_command(sid, seq, register, value));
-        self.out.send_blocking(buf, self.ack_timeout)?;
+        self.out.send(buf, self.ack_timeout)?;
 
         let deadline = Instant::now() + self.ack_timeout;
         loop {
@@ -527,12 +527,11 @@ impl SettingsBus {
             if remaining.is_zero() {
                 return Err(Error::Timeout("settings-bus acknowledgement"));
             }
-            let packet = self.inp.next_blocking(remaining).map_err(|e| match e {
+            let packet = self.inp.next(remaining).map_err(|e| match e {
                 Error::Timeout(_) => Error::Timeout("settings-bus acknowledgement"),
                 other => other,
             })?;
             let parsed = parse_response(&packet);
-            self.inp.recycle(packet);
             match parsed? {
                 Response::Ack {
                     sid: s,
@@ -584,10 +583,9 @@ impl SettingsBus {
     pub fn poll_tx_events(&mut self, wait: Duration) -> Result<Vec<TxEvent>, Error> {
         let mut wait = wait;
         loop {
-            match self.inp.next_blocking(wait) {
+            match self.inp.next(wait) {
                 Ok(packet) => {
                     let parsed = parse_response(&packet);
-                    self.inp.recycle(packet);
                     if let Ok(Response::Tx(event)) = parsed {
                         self.push_event(event);
                     }

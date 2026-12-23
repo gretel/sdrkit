@@ -6,9 +6,11 @@ license = "MIT"
 description = "A pure-Rust, in-process, user-space driver for the USRP B200 / B210 / B200mini family of software-defined radios"
 
 [dependencies]
-nusb = "0.1.10"
-tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time"] }
-num-complex = "0.4.6"
+sdrkit-driver-usb = { path = "../sdrkit-driver-usb" }
+num-complex.workspace = true
 bytemuck = "1.18"
-thiserror = "1.0"
+thiserror.workspace = true
 tracing = "0.1"
+
+[dev-dependencies]
+sdrkit-driver-usb = { path = "../sdrkit-driver-usb", features = ["fake"] }

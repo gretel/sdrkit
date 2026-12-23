@@ -28,8 +28,7 @@
 use crate::{Channel, Error};
 use num_complex::Complex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use tokio::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 /// Stream ID of receive samples from radio 0.
 pub const SID_RX0: u32 = 0x0000_00A0;
@@ -551,7 +550,7 @@ pub(crate) struct RxCounters {
 /// [`recv`](Self::recv) to take them in order. Dropping the handle stops
 /// the stream and releases the receive path.
 pub struct RxStream {
-    pub(crate) rx: mpsc::Receiver<Result<RxBuffer, Error>>,
+    pub(crate) rx: Option<mpsc::Receiver<Result<RxBuffer, Error>>>,
     pub(crate) overflows: Arc<AtomicU64>,
     pub(crate) counters: Arc<RxCounters>,
     pub(crate) stop: Option<Box<dyn FnOnce() + Send>>,
@@ -565,22 +564,23 @@ impl RxStream {
     /// dropped because the queue was full); streaming continues and the
     /// next call returns the samples that follow the gap. Returns
     /// `Err(Error::StreamClosed)` when the stream has ended.
-    pub async fn recv(&mut self) -> Result<RxBuffer, Error> {
-        match self.rx.recv().await {
-            Some(item) => item,
-            None => Err(Error::StreamClosed),
+    pub fn recv(&mut self) -> Result<RxBuffer, Error> {
+        let rx = self.rx.as_ref().ok_or(Error::StreamClosed)?;
+        match rx.recv() {
+            Ok(item) => item,
+            Err(_) => Err(Error::StreamClosed),
         }
     }
 
-    /// Blocking variant of [`recv`](Self::recv) for use outside an async
-    /// context.
+    /// Alias of [`recv`](Self::recv) kept for compatibility with the
+    /// earlier asynchronous API.
     pub fn recv_blocking(&mut self) -> Result<RxBuffer, Error> {
-        crate::transport::block_on(self.recv())
+        self.recv()
     }
 
     /// Wait for the next buffer and return only its samples.
-    pub async fn next(&mut self) -> Result<Vec<Complex<f32>>, Error> {
-        self.recv().await.map(|b| b.samples)
+    pub fn next(&mut self) -> Result<Vec<Complex<f32>>, Error> {
+        self.recv().map(|b| b.samples)
     }
 
     /// Total number of overflow events since the stream started.
@@ -603,7 +603,9 @@ impl RxStream {
     }
 
     fn shutdown(&mut self) {
-        self.rx.close();
+        // Drop the receiver first so a worker blocked sending an error
+        // fails fast instead of hanging the join below.
+        self.rx.take();
         if let Some(stop) = self.stop.take() {
             stop();
         }

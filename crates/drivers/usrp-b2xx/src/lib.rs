@@ -9,10 +9,13 @@
 //!
 //! ```no_run
 //! use std::path::Path;
+//! use std::sync::Arc;
+//! use sdrkit_driver_usb::UsbBus;
 //! use usrp_b2xx::{Channel, Device};
 //!
-//! # async fn demo() -> Result<(), usrp_b2xx::Error> {
+//! # fn demo(bus: Arc<dyn UsbBus>) -> Result<(), usrp_b2xx::Error> {
 //! let dev = Device::open_first(
+//!     &bus,
 //!     Path::new("usrp_b200_fw.hex"),
 //!     Path::new("usrp_b210_fpga.bin"),
 //! )?;
@@ -21,7 +24,7 @@
 //! dev.set_rx_gain(Channel::A, 40.0)?;
 //!
 //! let mut rx = dev.start_rx(&[Channel::A])?;
-//! let buffer = rx.recv().await?;
+//! let buffer = rx.recv()?;
 //! println!("{} samples", buffer.samples.len());
 //! # Ok(())
 //! # }
@@ -96,9 +99,9 @@ pub enum Error {
     /// USB or file I/O failure.
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
-    /// A USB transfer completed with an error.
-    #[error("USB transfer: {0}")]
-    Transfer(nusb::transfer::TransferError),
+    /// A USB transfer or access failure.
+    #[error("USB: {0}")]
+    Usb(#[from] sdrkit_driver_usb::UsbError),
     /// An operation did not complete in time.
     #[error("timed out: {0}")]
     Timeout(&'static str),

@@ -17,6 +17,8 @@
 
 use crate::transport::{self, UsbDevice};
 use crate::Error;
+use sdrkit_driver_usb::{UsbBus, UsbDeviceInfo};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Vendor request: write firmware bytes to RAM / jump to entry point.
@@ -280,25 +282,26 @@ pub fn upload_firmware(dev: &UsbDevice, records: &[DownloadRecord]) -> Result<()
 
 /// True when `info` describes a B2xx whose device firmware is running (as
 /// opposed to its bootloader, which reports the same VID:PID).
-pub fn firmware_running(info: &nusb::DeviceInfo) -> bool {
-    transport::is_b2xx(info.vendor_id(), info.product_id())
+pub fn firmware_running(info: &UsbDeviceInfo) -> bool {
+    transport::is_b2xx(info.vendor_id, info.product_id)
         && info
-            .manufacturer_string()
+            .manufacturer
+            .as_deref()
             .map(|m| FIRMWARE_MANUFACTURERS.contains(&m))
             .unwrap_or(false)
 }
 
 /// True when `info` describes a device waiting for a firmware upload:
 /// either a bare FX3 bootloader or a B2xx-identified bootloader.
-pub fn needs_firmware(info: &nusb::DeviceInfo) -> bool {
-    let (vid, pid) = (info.vendor_id(), info.product_id());
-    transport::is_fx3_bootloader(vid, pid) || (transport::is_b2xx(vid, pid) && !firmware_running(info))
+pub fn needs_firmware(info: &UsbDeviceInfo) -> bool {
+    transport::is_fx3_bootloader(info.vendor_id, info.product_id)
+        || (transport::is_b2xx(info.vendor_id, info.product_id) && !firmware_running(info))
 }
 
 /// Find the first attached device that is either running device firmware
 /// or waiting for an upload.
-pub fn find_device() -> Result<Option<nusb::DeviceInfo>, Error> {
-    let devices: Vec<_> = nusb::list_devices()?.collect();
+pub fn find_device(bus: &Arc<dyn UsbBus>) -> Result<Option<UsbDeviceInfo>, Error> {
+    let devices = bus.devices().map_err(Error::Usb)?;
     if let Some(d) = devices.iter().find(|d| firmware_running(d)) {
         return Ok(Some(d.clone()));
     }
@@ -308,18 +311,19 @@ pub fn find_device() -> Result<Option<nusb::DeviceInfo>, Error> {
 /// Wait for a device running the device firmware to appear on the bus.
 /// When `serial` is given, only a device with that serial number matches.
 pub fn wait_for_reenumeration(
+    bus: &Arc<dyn UsbBus>,
     serial: Option<&str>,
     timeout: Duration,
-) -> Result<nusb::DeviceInfo, Error> {
+) -> Result<UsbDeviceInfo, Error> {
     let deadline = Instant::now() + timeout;
     loop {
         // Enumeration can fail transiently while the bus is changing.
-        if let Ok(devices) = nusb::list_devices() {
+        if let Ok(devices) = bus.devices() {
             for d in devices {
                 if !firmware_running(&d) {
                     continue;
                 }
-                if serial.is_none() || d.serial_number() == serial {
+                if serial.is_none() || d.serial.as_deref() == serial {
                     return Ok(d);
                 }
             }
@@ -333,19 +337,23 @@ pub fn wait_for_reenumeration(
 
 /// Upload `firmware` to the bootloader described by `info` and wait for
 /// the device to re-enumerate. Returns the re-enumerated device.
-pub fn boot(info: &nusb::DeviceInfo, firmware: &[u8]) -> Result<nusb::DeviceInfo, Error> {
+pub fn boot(
+    bus: &Arc<dyn UsbBus>,
+    info: &UsbDeviceInfo,
+    firmware: &[u8],
+) -> Result<UsbDeviceInfo, Error> {
     let records = parse_firmware(firmware)?;
     {
-        let dev = UsbDevice::open(info)?;
+        let dev = UsbDevice::open(bus, info)?;
         tracing::info!(
             "uploading firmware to {:04x}:{:04x}",
-            info.vendor_id(),
-            info.product_id()
+            info.vendor_id,
+            info.product_id
         );
         upload_firmware(&dev, &records)?;
     }
     std::thread::sleep(SETTLE_TIME);
-    wait_for_reenumeration(None, REENUMERATION_TIMEOUT)
+    wait_for_reenumeration(bus, None, REENUMERATION_TIMEOUT)
 }
 
 #[cfg(test)]
