@@ -74,6 +74,9 @@ SUBSYSTEM=="usb", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="2838", MODE="0660"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="6089", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="604b", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="cc15", MODE="0660", TAG+="uaccess"
+# USRP B2xx: Ettus Research and NI
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2500", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="3923", MODE="0660", TAG+="uaccess"
 ```
 
 Then run `sudo udevadm control --reload-rules` and plug the device in again. A dongle with other USB ids needs a line with its ids; `lsusb` prints them.

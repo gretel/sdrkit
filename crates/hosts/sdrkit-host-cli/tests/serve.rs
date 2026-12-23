@@ -52,7 +52,7 @@ fn sdrkit_on(args: &[&str], usb: FakeUsb) -> (u8, String, String) {
     )
 }
 
-/// A scripted bus with a dongle that streams, a HackRF and a device that no driver takes.
+/// A scripted bus with a dongle that streams, a HackRF, an NI USRP B210 and a device that no driver takes.
 fn bus() -> FakeUsb {
     let text = "sdrkit-usb 1\nmode lenient\n\
         device 1 0bda:2838 bus=\"1\" ports=3 manufacturer=\"Realtek\" product=\"RTL2838UHIDIR\" serial=\"0001\"\n\
