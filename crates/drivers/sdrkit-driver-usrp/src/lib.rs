@@ -29,8 +29,8 @@ pub use tx::{TxAntenna, TxGainMode, UsrpTxSetting, TX_ANTENNA, TX_GAIN2, TX_GAIN
 
 use crate::error::device_error;
 use crate::link::{
-    identity_name, product_name, speed_text, Board, Facts, RadioShared, RestartKey, UsrpBoard,
-    UsrpRadio, MAX_GAIN_DB, MAX_RATE_1CH_HZ,
+    identity_name, product_name, speed_text, Board, Facts, RadioShared, RestartKey, RxConfig,
+    UsrpBoard, UsrpRadio, MAX_GAIN_DB, MAX_RATE_1CH_HZ, MAX_RATE_2CH_HZ,
 };
 use sdrkit_core::publish::field;
 use sdrkit_core::settings::Setting;
@@ -79,11 +79,6 @@ impl Receivers {
             Receivers::Both => StreamLayout::Separate(2),
             Receivers::Interleaved => StreamLayout::Interleaved(2),
         }
-    }
-
-    /// True when the layout uses two receivers.
-    pub fn two(&self) -> bool {
-        !matches!(self, Receivers::One)
     }
 }
 
@@ -270,11 +265,12 @@ pub const READINGS: &[&dyn Declare] = &[
     &QUEUE_DROPS,
 ];
 
-/// Writes the readings of the open board into `results`.
+/// Writes the readings of the open board into `results`, with the cached `locked` LO state and `alignment`.
 pub(crate) fn write_readings(
-    board: &dyn Board,
     facts: &Facts,
     counters: usrp_b2xx::RxStats,
+    locked: Option<bool>,
+    alignment: Option<[(usize, u8); 2]>,
     results: &mut Results,
 ) {
     let mut r = results.fields_mut();
@@ -293,9 +289,8 @@ pub(crate) fn write_readings(
         ),
     );
     r.set(&USB_SPEED, speed_text(facts.speed));
-    let locked = board.lo_locked(usrp_b2xx::Direction::Rx).ok();
     r.opt(&LO_LOCKED, locked);
-    let alignment = board.rx_alignment().map(|p| {
+    let alignment = alignment.map(|p| {
         format!(
             "A: {} samples, delay {}; B: {} samples, delay {}",
             p[0].0, p[0].1, p[1].0, p[1].1
@@ -330,7 +325,9 @@ const IQ_CF32: StreamFormat = StreamFormat {
     kind: Kind::Iq,
     sample: SampleType::Cf32,
     min_rate_hz: link::MIN_RATE_HZ,
-    max_rate_hz: MAX_RATE_1CH_HZ,
+    // A two-channel board drives both transmit channels, so its top rate is the two-channel limit;
+    // a single-channel board can reach the one-channel limit through `tx_limits()`.
+    max_rate_hz: MAX_RATE_2CH_HZ,
     channels: 1,
 };
 
@@ -570,30 +567,33 @@ impl Source for UsrpSource {
                 has: rings,
             });
         }
-        if sinks.len() == 2 {
-            if let Some(second) = sinks.pop() {
-                let stats = second.stats();
-                *lock(&self.shared.aux_stats) = Some(stats);
-                *lock(&self.shared.aux) = Some(second);
-            }
-        } else {
-            // Fewer rings than receivers: no second ring home for the stream to pick up.
-            lock(&self.shared.aux).take();
-            lock(&self.shared.aux_stats).take();
-        }
+        let second = if sinks.len() == 2 { sinks.pop() } else { None };
         let first = sinks.pop().ok_or(DriverError::Streams {
             given: 0,
             has: rings,
         })?;
-        let started = self.runner.start(first);
-        if started.is_err() {
-            lock(&self.shared.aux).take();
-            lock(&self.shared.aux_stats).take();
+        // Keep the running stream's second ring and its stats when the start is refused.
+        let old_aux = lock(&self.shared.aux).take();
+        let old_stats = lock(&self.shared.aux_stats).take();
+        if let Some(second) = second {
+            let stats = second.stats();
+            *lock(&self.shared.aux_stats) = Some(stats);
+            *lock(&self.shared.aux) = Some(second);
         }
-        started
+        match self.runner.start(first) {
+            Ok(started) => Ok(started),
+            Err(e) => {
+                *lock(&self.shared.aux) = old_aux;
+                *lock(&self.shared.aux_stats) = old_stats;
+                Err(e)
+            }
+        }
     }
 
     fn apply(&mut self, values: &Values) -> Result<Retuned, DriverError> {
+        if let Some(facts) = self.shared.board().map(|b| b.facts()) {
+            RxConfig::from_values(values, &facts)?;
+        }
         let r = self.runner.apply(values)?;
         if r == Retuned::NeedsRestart {
             self.layout = values.get(&RECEIVERS).layout();
@@ -620,8 +620,12 @@ impl Source for UsrpSource {
 
     fn poll(&mut self, results: &mut Results) -> Polled {
         let polled = self.runner.poll(results);
-        if let Some(line) = self.tx.as_ref().and_then(|t| t.problem()) {
-            results.problem(&line);
+        if let Some(t) = self.tx.as_ref() {
+            if let Some(e) = t.take_error_report() {
+                results.problem(&e.to_string());
+            } else if let Some(line) = t.problem() {
+                results.problem(&line);
+            }
         }
         polled
     }

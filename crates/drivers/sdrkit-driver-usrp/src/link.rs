@@ -49,6 +49,8 @@ pub const MAX_GAIN_DB: f64 = MAX_RX_GAIN;
 pub const DEFAULT_RATE_HZ: Hz = usrp_b2xx::device::DEFAULT_SAMPLE_RATE;
 /// The longest wait of one receive read; the worker looks for a stop between reads.
 pub const READ_SLICE: Duration = Duration::from_millis(20);
+/// How long the polled device readings (LO lock, RX alignment) are kept before they are read again, s.
+const READINGS_REFRESH: Duration = Duration::from_secs(1);
 
 /// The usual rates the board offers.
 pub const COMMON_RATES_HZ: &[Hz] = &[
@@ -623,12 +625,17 @@ pub fn speed_text(speed: Speed) -> &'static str {
     }
 }
 
+/// The cached device readings that take a control transfer: when they were read, the LO lock and the RX alignment.
+type CachedReadings = (Instant, Option<bool>, Option<[(usize, u8); 2]>);
+
 /// The receive side of an open board, as the shared runner drives it.
 pub struct UsrpRadio {
     board: Arc<dyn Board>,
     facts: Facts,
     shared: Arc<RadioShared>,
     config: Mutex<RxConfig>,
+    /// The cached readings that take a control transfer.
+    readings: Option<CachedReadings>,
 }
 
 impl UsrpRadio {
@@ -642,6 +649,7 @@ impl UsrpRadio {
             facts,
             shared,
             config: Mutex::new(RxConfig::default()),
+            readings: None,
         }
     }
 
@@ -750,6 +758,7 @@ impl Radio for UsrpRadio {
         *lock(&self.config) = new.clone();
         *lock(&self.shared.rx_config) = new;
         *lock(&self.shared.restart) = RestartKey::of(values);
+        self.readings = None;
         if let Some(stats) = lock(&self.shared.aux_stats).clone() {
             sdrkit_driver_core::dc::follow(&stats, values);
         }
@@ -767,6 +776,8 @@ impl Radio for UsrpRadio {
         };
         *lock(&self.shared.counters) = RxStats::default();
         let reader = self.board.start_rx(&channels).map_err(device_error)?;
+        // The start may calibrate the alignment of two channels; read the device readings again.
+        self.readings = None;
         self.shared.gate.rx_begin();
         let aux = if config.receivers == Receivers::Both {
             if let Some(stats) = lock(&self.shared.aux_stats).clone() {
@@ -855,8 +866,19 @@ impl Radio for UsrpRadio {
     }
 
     fn readings(&mut self, results: &mut Results) {
+        let now = Instant::now();
+        let stale = match &self.readings {
+            Some((at, _, _)) => now.duration_since(*at) >= READINGS_REFRESH,
+            None => true,
+        };
+        if stale {
+            let locked = self.board.lo_locked(Direction::Rx).ok();
+            let alignment = self.board.rx_alignment();
+            self.readings = Some((now, locked, alignment));
+        }
+        let (_, locked, alignment) = self.readings.unwrap_or((now, None, None));
         let counters = *lock(&self.shared.counters);
-        crate::write_readings(self.board.as_ref(), &self.facts, counters, results);
+        crate::write_readings(&self.facts, counters, locked, alignment, results);
     }
 }
 
@@ -932,6 +954,9 @@ impl UsrpStream {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+        if ctx.stopping() || sink.closed() {
+            return Ok(false);
+        }
         let reader = match self.board.start_rx(&self.channels) {
             Ok(r) => r,
             Err(_) if ctx.stopping() || sink.closed() => return Ok(false),
@@ -972,6 +997,9 @@ impl UsrpStream {
     }
 
     /// Marks `samples` missing before the samples written next: a gap in the ring, counted as radio-side loss.
+    ///
+    /// On `Separate(2)` the gap is applied to both rings even when it was seen in only one channel's timestamps:
+    /// both receivers share one clock and sample stream, so a missing device buffer is attributed to both channels.
     fn report_gap(&mut self, samples: u64, sink: &mut Sink) {
         if samples == 0 {
             return;

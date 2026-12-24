@@ -324,6 +324,10 @@ impl FakeBoard {
         lock(&self.state).lo_locked = locked;
         self
     }
+
+    fn set_lo_locked(&self, locked: Option<bool>) {
+        lock(&self.state).lo_locked = locked;
+    }
 }
 
 impl Board for FakeBoard {
@@ -465,7 +469,7 @@ fn read_iq(r: &mut RingReader, n: usize) -> Vec<Complex32> {
     out
 }
 
-fn wait_for(what: &str, f: impl Fn() -> bool) {
+fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(5);
     while !f() {
         assert!(Instant::now() < end, "timed out waiting for {what}");
@@ -508,7 +512,6 @@ fn the_settings_schema_has_the_expected_keys_defaults_and_choices() {
         ["manual", "slow_attack", "fast_attack", "hybrid"]
     );
     assert_eq!(d("gain2").default, Value::F64(-1.0));
-    assert_eq!(d("gain2").field.key.as_ref(), "gain2");
     assert_eq!(d("gain2").field.unit.as_ref(), "dB");
     assert_eq!(d("gainmode2").default, Value::Choice(0));
     assert_eq!(
@@ -516,7 +519,6 @@ fn the_settings_schema_has_the_expected_keys_defaults_and_choices() {
         ["follow", "manual", "slow_attack", "fast_attack", "hybrid"]
     );
     assert_eq!(d("dc_removal").default, Value::Bool(true));
-    assert_eq!(d("dc_removal").field.key.as_ref(), "dc_removal");
     // The selections have their sections in the standard order.
     let problems = form::check(&s);
     assert!(problems.is_empty(), "{problems:?}");
@@ -529,6 +531,7 @@ fn the_settings_schema_has_the_expected_keys_defaults_and_choices() {
     assert!(desc.addresses.iter().any(|a| a.starts_with("usb:usrp:")));
     assert_eq!(desc.produces[0].sample, SampleType::Cs16);
     assert_eq!(desc.accepts[0].sample, SampleType::Cf32);
+    assert_eq!(desc.accepts[0].max_rate_hz, MAX_RATE_2CH_HZ);
     assert!(READINGS.iter().any(|f| f.key() == "rx_alignment"));
     assert_eq!(UsrpSetting::SETTINGS.len(), 7);
 }
@@ -876,6 +879,75 @@ fn rate_receivers_and_images_changes_need_a_restart() {
     ]);
     assert_eq!(src.apply(&new_images).unwrap(), Retuned::NeedsRestart);
     src.stop();
+}
+
+#[test]
+fn restart_settings_are_validated_before_a_restart() {
+    let base = values(&[
+        ("receivers", Value::Choice(0)),
+        ("rate", Value::Hz(1e6)),
+        ("centre_hz", Value::Hz(100e6)),
+    ]);
+    // Two receivers on a one-channel board is refused at once, not turned into a restart.
+    let board = FakeBoard::b200();
+    let bus = fake_bus(Product::B200, "30AB123");
+    let driver = UsrpDriver::with_opener(Arc::new(bus) as Arc<dyn UsbBus>, opener(board.clone()));
+    let mut src = driver.open("usrp:", &base).unwrap();
+    let (w, _r) = ring(64, SampleType::Cs16);
+    src.start(w).unwrap();
+    let both = values(&[
+        ("receivers", Value::Choice(1)),
+        ("rate", Value::Hz(1e6)),
+        ("centre_hz", Value::Hz(100e6)),
+    ]);
+    let e = src.apply(&both).unwrap_err();
+    assert!(
+        matches!(e, DriverError::Refused { id } if id == own_id(UsrpSetting::Receivers)),
+        "{e:?}"
+    );
+    src.stop();
+
+    // A two-channel rate above the two-channel limit is refused at once too.
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let driver = UsrpDriver::with_opener(Arc::new(bus) as Arc<dyn UsbBus>, opener(board.clone()));
+    let mut src = driver.open("usrp:", &base).unwrap();
+    let (w, _r) = ring(64, SampleType::Cs16);
+    src.start(w).unwrap();
+    let too_fast = values(&[
+        ("receivers", Value::Choice(1)),
+        ("rate", Value::Hz(40e6)),
+        ("centre_hz", Value::Hz(100e6)),
+    ]);
+    let e = src.apply(&too_fast).unwrap_err();
+    assert!(
+        matches!(e, DriverError::Refused { id } if id == RadioSetting::Rate.id()),
+        "{e:?}"
+    );
+    src.stop();
+}
+
+#[test]
+fn device_readings_are_cached_and_refreshed_on_a_change() {
+    let board = FakeBoard::b210().with_lo_locked(Some(true));
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let driver = UsrpDriver::with_opener(Arc::new(bus) as Arc<dyn UsbBus>, opener(board.clone()));
+    let kind = DriverKind::new(Box::new(driver));
+    let v = values(&[("rate", Value::Hz(1e6)), ("centre_hz", Value::Hz(100e6))]);
+    let mut radio = kind.open("usrp:", &v).unwrap();
+    let mut events = Vec::new();
+    radio.poll(0.0, &mut events);
+    assert_eq!(radio.results().fields().get(&crate::LO_LOCKED), Some(true));
+    // A change on the board is not polled again while the reading is cached.
+    board.set_lo_locked(Some(false));
+    radio.poll(0.0, &mut events);
+    assert_eq!(radio.results().fields().get(&crate::LO_LOCKED), Some(true));
+    // A settings change drops the cached readings, so the next poll reads the board.
+    let id = schema().id("centre_hz").unwrap();
+    radio.apply(id, &Value::Hz(200e6)).unwrap();
+    radio.poll(0.0, &mut events);
+    assert_eq!(radio.results().fields().get(&crate::LO_LOCKED), Some(false));
+    radio.stop();
 }
 
 #[test]
@@ -1355,6 +1427,7 @@ fn channel_combination_checks_follow_the_crate() {
     assert!(check_combination(2, 1).is_err());
     let e = check_combination(1, 2).unwrap_err();
     assert!(e.to_string().contains("unsupported channel combination"), "{e}");
+    assert!(e.to_string().contains("1+0") && e.to_string().contains("0+1"), "{e}");
     for (rx, tx) in [(0, 1), (1, 0), (1, 1), (2, 0), (0, 2), (2, 2)] {
         assert!(check_combination(rx, tx).is_ok(), "{rx}+{tx}");
     }
@@ -1794,6 +1867,41 @@ fn underflow_and_late_are_counted_and_reported() {
     assert!(loss.radio_events >= 1, "{loss:?}");
     assert_eq!(loss.radio_lost, 0);
     tx.disarm();
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn a_fatal_writer_error_is_reported_once_by_the_source() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    board.inject_send_error(DeviceError::Protocol("packets out of order"));
+    tx.arm().unwrap();
+    let iq = vec![Complex32::new(0.25, 0.25); 8];
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    wait_for("the writer error", || tx.push(&iq, Duration::ZERO).is_err());
+    let desc = UsrpDriver::new(Arc::new(sdrkit_driver_usb::NoUsb)).descriptor();
+    let mut res = sdrkit_core::Results::new(desc.decl().results().clone());
+    src.poll(&mut res);
+    assert!(
+        res.log_lines().iter().any(|l| l.contains("packets out of order")),
+        "{:?}",
+        res.log_lines()
+    );
+    assert!(res.status().summary.contains("packets out of order"), "{:?}", res.status());
+    src.poll(&mut res);
+    let reports = res
+        .log_lines()
+        .iter()
+        .filter(|l| l.contains("packets out of order"))
+        .count();
+    assert_eq!(reports, 1, "the fatal error is reported once: {:?}", res.log_lines());
     drop(tx);
     src.stop();
 }

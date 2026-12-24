@@ -190,14 +190,10 @@ mod tests {
             (0x3923, 0x7813),
             (0x3923, 0x7814),
         ] {
-            let d = dev(1, vid, pid, None, &[1]);
-            let _ = &d;
             assert!(is_usrp(vid, pid), "{vid:04x}:{pid:04x}");
             assert!(!is_bootloader(vid, pid));
         }
         for pid in [0x00f0, 0x00f3] {
-            let d = dev(1, 0x04b4, pid, None, &[1]);
-            let _ = &d;
             assert!(is_bootloader(0x04b4, pid), "{pid:04x}");
             assert!(!is_usrp(0x04b4, pid));
         }

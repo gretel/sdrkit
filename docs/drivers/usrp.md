@@ -118,7 +118,7 @@ Streams it accepts:
 
 | Kind | Sample | Rates | Channels |
 |---|---|---|---|
-| Iq | Cf32 | 2 kHz to 61.44 MHz | 1 |
+| Iq | Cf32 | 2 kHz to 30.72 MHz | 1 |
 
 ## Try it
 

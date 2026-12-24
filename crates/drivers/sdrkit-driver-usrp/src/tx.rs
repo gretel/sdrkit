@@ -301,6 +301,8 @@ struct Control {
     cyclic_next: u64,
     stop: bool,
     error: Option<DriverError>,
+    /// The fatal writer error was written into the source's results once.
+    reported_error: bool,
     problem: Option<String>,
     stats: TxStats,
 }
@@ -369,6 +371,17 @@ impl TxShared {
 
     fn error(&self) -> Option<DriverError> {
         lock(&self.state).error.clone()
+    }
+
+    /// The fatal writer error, to report once: the first call returns it and later calls return `None`.
+    pub(crate) fn take_error_report(&self) -> Option<DriverError> {
+        let mut c = lock(&self.state);
+        if c.reported_error {
+            return None;
+        }
+        let e = c.error.clone()?;
+        c.reported_error = true;
+        Some(e)
     }
 }
 

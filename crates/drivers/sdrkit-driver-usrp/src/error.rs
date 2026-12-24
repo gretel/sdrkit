@@ -17,7 +17,7 @@ pub enum UsrpError {
     #[error("{0}")]
     Image(String),
     /// Two channels in one direction with one in the other, a combination the hardware cannot run.
-    #[error("unsupported channel combination: {rx} receive channel(s) with {tx} transmit channel(s) (valid are 1+1, 2+0, 0+2 and 2+2)")]
+    #[error("unsupported channel combination: {rx} receive channel(s) with {tx} transmit channel(s) (valid are 1+0, 2+0, 0+1, 0+2, 1+1 and 2+2)")]
     Combination {
         /// Active receive channels.
         rx: usize,
@@ -33,7 +33,7 @@ impl UsrpError {
     /// The error for a missing image file at `path`, naming the file and the `images` setting.
     pub(crate) fn image_missing(path: &std::path::Path, what: &str) -> UsrpError {
         UsrpError::Image(format!(
-            "{what} {}: not found; set the `images` setting to the folder that holds the USRP images",
+            "{what} {}: not found; set the `images` setting (sdrkit: `--set images=<folder>`) to the folder that holds the USRP images",
             path.display()
         ))
     }
