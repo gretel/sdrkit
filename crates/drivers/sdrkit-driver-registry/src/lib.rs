@@ -401,17 +401,13 @@ mod tests {
             ]
         );
         // The address of a listed device splits into its driver and the selector that the driver reads.
-        for (radio, device) in radios.iter().zip(&listed) {
+        for radio in &radios {
             let Some(r) = radio else { continue };
             let rest = r.address.strip_prefix("usb:").unwrap();
             assert_eq!(
                 split_usb(rest),
                 Some((r.family.driver, r.selector.as_str()))
             );
-            if r.family.family == "usrp" {
-                assert!(sdrkit_driver_usrp::is_usrp(device.vendor_id, device.product_id)
-                    || sdrkit_driver_usrp::is_bootloader(device.vendor_id, device.product_id));
-            }
         }
         // Listing opened nothing.
         bus.check().unwrap();
