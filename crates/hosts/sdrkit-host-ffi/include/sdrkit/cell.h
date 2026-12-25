@@ -328,7 +328,7 @@ typedef struct sdrkit_cell_fields {
   int64_t operators;
   // The notice.
   sdrkit_string banner;
-  // Cells that show a sign of a cell-site simulator.
+  // Listed cells that show a sign of a cell-site simulator.
   int64_t flagged;
 } sdrkit_cell_fields;
 

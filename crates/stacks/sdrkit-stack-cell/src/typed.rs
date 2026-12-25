@@ -1013,7 +1013,7 @@ pub struct CellFields<'a> {
     /// The notice.
     #[field(label = "Notice")]
     pub banner: &'a str,
-    /// Cells that show a sign of a cell-site simulator.
+    /// Listed cells that show a sign of a cell-site simulator.
     #[field(label = "Flagged")]
     pub flagged: i64,
 }

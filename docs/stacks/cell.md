@@ -151,7 +151,7 @@ Struct `CellFields`. The result fields of `cell`.
 | `identified` | whole number | always | 1.0 | Cells with SIB1. |
 | `operators` | whole number | always | 1.0 | Operators of the cells. |
 | `banner` | text | always | 1.0 | The notice. |
-| `flagged` | whole number | always | 1.11 | Cells that show a sign of a cell-site simulator. |
+| `flagged` | whole number | always | 1.11 | Listed cells that show a sign of a cell-site simulator. |
 
 ### Result fields
 

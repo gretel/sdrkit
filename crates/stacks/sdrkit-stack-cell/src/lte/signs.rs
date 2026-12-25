@@ -76,41 +76,72 @@ fn legacy_priority(c: &LteCell) -> Option<(&'static str, u8)> {
         .max_by_key(|&(_, p)| p)
 }
 
+/// Whether SIB1 schedules fewer than two system information blocks, with the number it schedules.
+fn incomplete(c: &LteCell) -> Option<usize> {
+    let s = c.sib1.as_ref()?;
+    let n = s.scheduling.len();
+    (n < 2).then_some(n)
+}
+
+/// The legacy system, its priority and the highest LTE priority when a legacy carrier outranks the LTE carriers.
+fn downgrade(c: &LteCell) -> Option<(&'static str, u8, Option<u8>)> {
+    let (system, p) = legacy_priority(c)?;
+    let lte = lte_priority(c);
+    // Without a priority of an LTE carrier read yet (SIB3, SIB5), a legacy priority of 0 is what a network that only
+    // lists GSM carriers leaves them at: no sign until a priority above 0 shows, or an LTE priority is read.
+    lte.map_or(p > 0, |l| p > l).then_some((system, p, lte))
+}
+
+/// Whether the identity that SIB1 reads differs from the first identity read, without the texts.
+fn identity_changed(c: &LteCell) -> bool {
+    let (Some(s), Some(first)) = (&c.sib1, &c.identity_first) else {
+        return false;
+    };
+    let plmn = s.plmns.first().map(String::as_str).unwrap_or_default();
+    plmn != first.plmn || s.tac != first.tac || s.cell_id != first.cell_id
+}
+
+/// The flags of the signs in the broadcast of `c`, without the texts.
+pub fn mask(c: &LteCell) -> CellSigns {
+    let mut flags = CellSigns::empty();
+    if incomplete(c).is_some() {
+        flags.insert(CellSigns::INCOMPLETE_SIB);
+    }
+    if downgrade(c).is_some() {
+        flags.insert(CellSigns::SIB7_DOWNGRADE);
+    }
+    if identity_changed(c) {
+        flags.insert(CellSigns::IDENTITY_CHANGED);
+    }
+    flags
+}
+
 /// The signs in the broadcast of `c`, in the order of [`CellSigns::FLAGS`].
 pub fn signs(c: &LteCell) -> Vec<Sign> {
     let mut out = Vec::new();
-    if let Some(s) = &c.sib1 {
-        // Rayhunter's incomplete-SIB check: a real cell schedules at least two system information blocks besides SIB1.
-        if s.scheduling.len() < 2 {
-            let n = s.scheduling.len();
-            let text = if n == 0 {
-                "SIB1 schedules no system information message".to_owned()
-            } else {
-                format!("SIB1 schedules {n} system information message{}", plural(n))
-            };
-            out.push(Sign {
-                flag: CellSigns::INCOMPLETE_SIB,
-                text,
-            });
-        }
+    if let Some(n) = incomplete(c) {
+        let text = if n == 0 {
+            "SIB1 schedules no system information message".to_owned()
+        } else {
+            format!("SIB1 schedules {n} system information message{}", plural(n))
+        };
+        out.push(Sign {
+            flag: CellSigns::INCOMPLETE_SIB,
+            text,
+        });
     }
-    if let Some((system, p)) = legacy_priority(c) {
-        let lte = lte_priority(c);
-        // Without a priority of an LTE carrier read yet (SIB3, SIB5), a legacy priority of 0 is what a network that only
-        // lists GSM carriers leaves them at: no sign until a priority above 0 shows, or an LTE priority is read.
-        if lte.map_or(p > 0, |l| p > l) {
-            let text = match lte {
-                Some(l) => format!("{system} at reselection priority {p} over LTE at priority {l}"),
-                None => format!("{system} at reselection priority {p} and no LTE priority"),
-            };
-            out.push(Sign {
-                flag: CellSigns::SIB7_DOWNGRADE,
-                text,
-            });
-        }
+    if let Some((system, p, lte)) = downgrade(c) {
+        let text = match lte {
+            Some(l) => format!("{system} at reselection priority {p} over LTE at priority {l}"),
+            None => format!("{system} at reselection priority {p} and no LTE priority"),
+        };
+        out.push(Sign {
+            flag: CellSigns::SIB7_DOWNGRADE,
+            text,
+        });
     }
-    if let (Some(now), Some(first)) = (identity(c), &c.identity_first) {
-        if &now != first {
+    if identity_changed(c) {
+        if let (Some(now), Some(first)) = (identity(c), &c.identity_first) {
             out.push(Sign {
                 flag: CellSigns::IDENTITY_CHANGED,
                 text: format!(
@@ -190,6 +221,7 @@ mod tests {
         };
         assert!(signs(&c).is_empty());
         assert!(flags(&signs(&c)).is_empty());
+        assert!(mask(&c).is_empty());
     }
 
     /// SIB1 schedules fewer than two system information blocks: Rayhunter's incomplete-SIB sign.
@@ -201,11 +233,14 @@ mod tests {
         };
         let s = signs(&c);
         assert_eq!(flags(&s), CellSigns::INCOMPLETE_SIB);
+        assert_eq!(mask(&c), flags(&s));
         assert_eq!(text(&s), "SIB1 schedules 1 system information message");
         c.sib1 = Some(sib1(0, 100, 200));
+        assert_eq!(mask(&c), CellSigns::INCOMPLETE_SIB);
         assert_eq!(text(&signs(&c)), "SIB1 schedules no system information message");
         c.sib1 = Some(sib1(2, 100, 200));
         assert!(signs(&c).is_empty());
+        assert!(mask(&c).is_empty());
     }
 
     /// A GSM or UMTS carrier with a priority above every LTE priority: the SIB6/7 downgrade. An equal priority or a lower
@@ -222,6 +257,7 @@ mod tests {
         };
         let s = signs(&c(Some(3), Some(7)));
         assert_eq!(flags(&s), CellSigns::SIB7_DOWNGRADE);
+        assert_eq!(mask(&c(Some(3), Some(7))), flags(&s));
         assert_eq!(text(&s), "GSM at reselection priority 7 over LTE at priority 3");
         assert!(signs(&c(Some(7), Some(7))).is_empty());
         assert!(signs(&c(Some(7), Some(3))).is_empty());
@@ -283,6 +319,7 @@ mod tests {
             });
             let s = signs(&c);
             assert_eq!(flags(&s), CellSigns::IDENTITY_CHANGED);
+            assert_eq!(mask(&c), flags(&s));
             assert_eq!(
                 text(&s),
                 format!("identity {plmn} TAC {tac} cell {cell_id} changed from 262-02 TAC 100 cell 200")

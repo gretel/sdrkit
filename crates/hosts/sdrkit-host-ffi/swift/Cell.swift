@@ -157,7 +157,7 @@ public struct CellFields {
     public var operators: Int64
     /// The notice.
     public var banner: String
-    /// Cells that show a sign of a cell-site simulator.
+    /// Listed cells that show a sign of a cell-site simulator.
     public var flagged: Int64
 
     init(_ c: sdrkit_cell_fields) {
