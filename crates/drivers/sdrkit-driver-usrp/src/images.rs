@@ -51,17 +51,36 @@ pub fn search_dirs(explicit: &str, env: Option<&str>, home: Option<&Path>) -> Ve
     dirs
 }
 
-/// Resolves the images folder: the explicit folder if not empty, else `env` if it names an existing folder, else the
-/// first existing fixed folder in order; with none existing, the first folder of the search order.
-pub fn resolve_dir(explicit: &str, env: Option<&str>, home: Option<&Path>) -> PathBuf {
-    if !explicit.trim().is_empty() {
-        return PathBuf::from(explicit.trim());
-    }
+/// Resolves `file` in the search order: the explicit folder if not empty, else `env` if not empty, the home
+/// folder's `.local/share/uhd/images` if a home is known, then [`DEFAULT_DIRS`]. The first folder that holds
+/// `file` wins.
+///
+/// # Errors
+///
+/// [`UsrpError::Image`] naming every path searched and the `images` setting if no folder holds `file`.
+pub fn resolve_file(
+    explicit: &str,
+    env: Option<&str>,
+    home: Option<&Path>,
+    file: &str,
+) -> Result<PathBuf, UsrpError> {
     let dirs = search_dirs(explicit, env, home);
-    dirs.iter()
-        .find(|d| d.is_dir())
-        .cloned()
-        .unwrap_or_else(|| dirs[0].clone())
+    let mut searched = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let path = dir.join(file);
+        if path.is_file() {
+            return Ok(path);
+        }
+        searched.push(path);
+    }
+    let searched = searched
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(UsrpError::Image(format!(
+        "{file} not found; searched {searched}; set the `images` setting (sdrkit: `--set images=<folder>`) to the folder that holds the USRP images"
+    )))
 }
 
 /// The home folder of the user, from `HOME` or `USERPROFILE` if set.
@@ -71,43 +90,97 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Resolves the images folder from the process environment: the `images` setting, `UHD_IMAGES_DIR`, the home folder and
-/// the fixed folders.
-pub fn resolve(explicit: &str) -> PathBuf {
+fn read_image(path: &Path, what: &str) -> Result<Vec<u8>, UsrpError> {
+    std::fs::read(path).map_err(|_| UsrpError::image_missing(path, what))
+}
+
+/// Loads the firmware image, searching in the order of [`search_dirs`] for [`FIRMWARE_FILE`].
+///
+/// # Errors
+///
+/// [`UsrpError::Image`] naming the searched paths or the unreadable path and the `images` setting.
+pub fn load_firmware(explicit: &str) -> Result<Vec<u8>, UsrpError> {
     let env = std::env::var(IMAGES_ENV).ok();
-    resolve_dir(explicit, env.as_deref(), home_dir().as_deref())
+    load_firmware_in(explicit, env.as_deref(), home_dir().as_deref())
+}
+
+/// Loads the firmware image from the search folders `explicit`, `env` and `home`.
+pub fn load_firmware_in(
+    explicit: &str,
+    env: Option<&str>,
+    home: Option<&Path>,
+) -> Result<Vec<u8>, UsrpError> {
+    let path = resolve_file(explicit, env, home, FIRMWARE_FILE)?;
+    read_image(&path, "firmware image")
+}
+
+/// Loads the bitstream of `product`, searching in the order of [`search_dirs`] for its file name.
+///
+/// # Errors
+///
+/// [`UsrpError::Image`] naming the searched paths or the unreadable path and the `images` setting.
+pub fn load_bitstream(explicit: &str, product: Product) -> Result<Vec<u8>, UsrpError> {
+    let env = std::env::var(IMAGES_ENV).ok();
+    load_bitstream_in(explicit, env.as_deref(), home_dir().as_deref(), product)
+}
+
+/// Loads the bitstream of `product` from the search folders `explicit`, `env` and `home`.
+pub fn load_bitstream_in(
+    explicit: &str,
+    env: Option<&str>,
+    home: Option<&Path>,
+    product: Product,
+) -> Result<Vec<u8>, UsrpError> {
+    let name = bitstream_file(product);
+    let path = resolve_file(explicit, env, home, name)?;
+    read_image(&path, &format!("bitstream {name}"))
+}
+
+/// Validates that the images of `product` can be resolved and read: its bitstream, plus the firmware when the
+/// board needs it.
+///
+/// # Errors
+///
+/// [`UsrpError::Image`] naming the searched paths or the unreadable path and the `images` setting.
+pub fn check_images(explicit: &str, product: Product, firmware: bool) -> Result<(), UsrpError> {
+    let env = std::env::var(IMAGES_ENV).ok();
+    check_images_in(explicit, env.as_deref(), home_dir().as_deref(), product, firmware)
+}
+
+/// Validates the images from the search folders `explicit`, `env` and `home`.
+pub fn check_images_in(
+    explicit: &str,
+    env: Option<&str>,
+    home: Option<&Path>,
+    product: Product,
+    firmware: bool,
+) -> Result<(), UsrpError> {
+    let mut files = vec![bitstream_file(product)];
+    if firmware {
+        files.push(FIRMWARE_FILE);
+    }
+    for file in files {
+        let path = resolve_file(explicit, env, home, file)?;
+        let what = if file == FIRMWARE_FILE {
+            "firmware image".to_owned()
+        } else {
+            format!("bitstream {file}")
+        };
+        std::fs::File::open(&path).map_err(|_| UsrpError::image_missing(&path, &what))?;
+    }
+    Ok(())
 }
 
 /// The expected path of the firmware image in `dir`.
+#[cfg(test)]
 pub fn firmware_path(dir: &Path) -> PathBuf {
     dir.join(FIRMWARE_FILE)
 }
 
 /// The expected path of the bitstream of `product` in `dir`.
+#[cfg(test)]
 pub fn bitstream_path(dir: &Path, product: Product) -> PathBuf {
     dir.join(bitstream_file(product))
-}
-
-/// Reads the firmware image of `dir`.
-///
-/// # Errors
-///
-/// [`UsrpError::Image`] naming the expected path and the `images` setting if the file is missing or cannot be read.
-pub fn read_firmware(dir: &Path) -> Result<Vec<u8>, UsrpError> {
-    let path = firmware_path(dir);
-    std::fs::read(&path).map_err(|_| UsrpError::image_missing(&path, "firmware image"))
-}
-
-/// Reads the bitstream of `product` from `dir`.
-///
-/// # Errors
-///
-/// [`UsrpError::Image`] naming the expected path and the `images` setting if the file is missing or cannot be read.
-pub fn read_bitstream(dir: &Path, product: Product) -> Result<Vec<u8>, UsrpError> {
-    let path = bitstream_path(dir, product);
-    let name = bitstream_file(product);
-    std::fs::read(&path)
-        .map_err(|_| UsrpError::image_missing(&path, &format!("bitstream {name}")))
 }
 
 #[cfg(test)]
@@ -119,7 +192,8 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tmp");
+        let p = root.join(format!(
             "sdrkit-usrp-images-{}-{tag}-{n}",
             std::process::id()
         ));
@@ -136,10 +210,25 @@ mod tests {
         let explicit = "/explicit/uhd";
         let dirs = search_dirs(explicit, Some(env.to_str().unwrap()), Some(&home));
         assert_eq!(dirs, vec![PathBuf::from(explicit)]);
+        let explicit_dir = temp_dir("explicit");
+        let file = "usrp_b210_fpga.bin";
+        let explicit_path = explicit_dir.join(file);
+        std::fs::write(&explicit_path, b"fpga").unwrap();
+        std::fs::write(env.join(file), b"env").unwrap();
+        let home_images = home.join(".local/share/uhd/images");
+        std::fs::create_dir_all(&home_images).unwrap();
+        std::fs::write(home_images.join(file), b"home").unwrap();
         assert_eq!(
-            resolve_dir(explicit, Some(env.to_str().unwrap()), Some(&home)),
-            PathBuf::from(explicit)
+            resolve_file(
+                explicit_dir.to_str().unwrap(),
+                Some(env.to_str().unwrap()),
+                Some(&home),
+                file
+            )
+            .unwrap(),
+            explicit_path
         );
+        let _ = std::fs::remove_dir_all(&explicit_dir);
         let _ = std::fs::remove_dir_all(&env);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -148,10 +237,11 @@ mod tests {
     fn the_environment_folder_is_the_fallback_then_the_home_folder_then_the_fixed_ones() {
         let env = temp_dir("env");
         let home = temp_dir("home");
-        let _ = std::fs::create_dir_all(home.join(".local/share/uhd/images"));
+        let home_images = home.join(".local/share/uhd/images");
+        let _ = std::fs::create_dir_all(&home_images);
         let dirs = search_dirs("", Some(env.to_str().unwrap()), Some(&home));
         assert_eq!(dirs[0], env);
-        assert_eq!(dirs[1], home.join(".local/share/uhd/images"));
+        assert_eq!(dirs[1], home_images);
         assert_eq!(
             &dirs[2..],
             &DEFAULT_DIRS
@@ -159,18 +249,52 @@ mod tests {
                 .map(PathBuf::from)
                 .collect::<Vec<_>>()[..]
         );
-        // With the environment folder present it is resolved, not the home folder.
+        // The environment folder wins when it holds the file.
+        let file = "usrp_b210_fpga.bin";
+        std::fs::write(env.join(file), b"env").unwrap();
         assert_eq!(
-            resolve_dir("", Some(env.to_str().unwrap()), Some(&home)),
-            env
+            resolve_file("", Some(env.to_str().unwrap()), Some(&home), file).unwrap(),
+            env.join(file)
         );
-        // An environment folder that does not exist falls back to an existing one.
+        // An environment folder that does not exist falls back to the home folder.
+        std::fs::write(home_images.join(file), b"home").unwrap();
         let missing = temp_dir("missing");
         let _ = std::fs::remove_dir_all(&missing);
         assert_eq!(
-            resolve_dir("", Some(missing.to_str().unwrap()), Some(&home)),
-            home.join(".local/share/uhd/images")
+            resolve_file("", Some(missing.to_str().unwrap()), Some(&home), file).unwrap(),
+            home_images.join(file)
         );
+        let _ = std::fs::remove_dir_all(&env);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_existing_earlier_folder_missing_the_file_does_not_shadow_a_later_one() {
+        let env = temp_dir("env-empty");
+        let home = temp_dir("home-full");
+        let home_images = home.join(".local/share/uhd/images");
+        std::fs::create_dir_all(&home_images).unwrap();
+        let file = bitstream_file(Product::B210);
+        std::fs::write(home_images.join(file), b"fpga").unwrap();
+        assert_eq!(
+            resolve_file("", Some(env.to_str().unwrap()), Some(&home), file).unwrap(),
+            home_images.join(file),
+            "the existing empty environment folder does not shadow the file in the home folder"
+        );
+        let e = resolve_file(
+            "",
+            Some(env.to_str().unwrap()),
+            Some(&home),
+            "absent.bin",
+        )
+        .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains(&env.join("absent.bin").display().to_string()), "{msg}");
+        assert!(
+            msg.contains(&home_images.join("absent.bin").display().to_string()),
+            "{msg}"
+        );
+        assert!(msg.contains("images"), "{msg}");
         let _ = std::fs::remove_dir_all(&env);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -219,14 +343,17 @@ mod tests {
     #[test]
     fn a_missing_firmware_names_the_path_and_the_images_setting() {
         let dir = temp_dir("firmware");
-        let e = read_firmware(&dir).unwrap_err();
+        let e = load_firmware_in(dir.to_str().unwrap(), None, None).unwrap_err();
         let msg = e.to_string();
         let expected = dir.join("usrp_b200_fw.hex");
         assert!(msg.contains(&expected.display().to_string()), "{msg}");
         assert!(msg.contains("usrp_b200_fw.hex"), "{msg}");
         assert!(msg.contains("images"), "{msg}");
         std::fs::write(expected, b"fw").unwrap();
-        assert_eq!(read_firmware(&dir).unwrap(), b"fw");
+        assert_eq!(
+            load_firmware_in(dir.to_str().unwrap(), None, None).unwrap(),
+            b"fw"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -240,7 +367,7 @@ mod tests {
             (Product::B205Mini, "usrp_b205mini_fpga.bin"),
             (Product::B206Mini, "usrp_b206mini_fpga.bin"),
         ] {
-            let e = read_bitstream(&dir, product).unwrap_err();
+            let e = load_bitstream_in(dir.to_str().unwrap(), None, None, product).unwrap_err();
             let msg = e.to_string();
             let expected = dir.join(name);
             assert!(msg.contains(&expected.display().to_string()), "{msg}");
@@ -249,7 +376,10 @@ mod tests {
         }
         let name = bitstream_file(Product::B210);
         std::fs::write(dir.join(name), b"fpga").unwrap();
-        assert_eq!(read_bitstream(&dir, Product::B210).unwrap(), b"fpga");
+        assert_eq!(
+            load_bitstream_in(dir.to_str().unwrap(), None, None, Product::B210).unwrap(),
+            b"fpga"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

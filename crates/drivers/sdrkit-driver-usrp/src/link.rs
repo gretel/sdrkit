@@ -19,6 +19,7 @@ use sdrkit_driver_core::{
 };
 use sdrkit_driver_usb::{Speed, UsbDeviceInfo, UsbError};
 use sdrkit_graph::stream::SampleType;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -49,6 +50,9 @@ pub const MAX_GAIN_DB: f64 = MAX_RX_GAIN;
 pub const DEFAULT_RATE_HZ: Hz = usrp_b2xx::device::DEFAULT_SAMPLE_RATE;
 /// The longest wait of one receive read; the worker looks for a stop between reads.
 pub const READ_SLICE: Duration = Duration::from_millis(20);
+/// The longest wait of a paused receive worker between checks for a stop; the gate's condvar wakes it as soon as
+/// the pause ends.
+const PAUSE_POLL: Duration = Duration::from_millis(20);
 /// How long the polled device readings (LO lock, RX alignment) are kept before they are read again, s.
 const READINGS_REFRESH: Duration = Duration::from_secs(1);
 
@@ -366,6 +370,20 @@ impl RxGate {
         g.pause_requested = false;
         g.tx_active = false;
         self.cv.notify_all();
+    }
+
+    /// Waits until the pause ends or `timeout` passes. Returns true when the receive worker may open its stream
+    /// again, false when the timeout expired during the pause. [`RxGate::release_pause`] wakes it at once.
+    pub fn wait_pause_end(&self, timeout: Duration) -> bool {
+        let g = lock(&self.inner);
+        if !g.pause_requested {
+            return true;
+        }
+        let (g, _) = self
+            .cv
+            .wait_timeout(g, timeout)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !g.pause_requested
     }
 
     /// True while the transmitter asks the receive worker to pause.
@@ -893,10 +911,16 @@ pub struct UsrpStream {
     rate: Hz,
     reader: Option<Box<dyn RxRead>>,
     aux: Option<RingWriter>,
-    pending: [Option<RxBuffer>; 2],
+    /// Buffers waiting for the other channel in the interleaved layout, per channel in arrival order.
+    pending: [VecDeque<RxBuffer>; 2],
+    /// Receive counters of the crate streams that `pause` already stopped.
+    stats_base: RxStats,
     last: [Option<(u64, usize)>; 2],
     pending_gap: bool,
     pending_seen: usize,
+    /// Device-timestamp spans (ticks) whose loss was already reported, merged and sorted, so an unpaired buffer
+    /// dropped in the same interval after a gap is not counted twice in the interleaved layout.
+    gap_spans: Vec<(u64, u64)>,
     ticks_per_sample: u32,
     bytes: Vec<u8>,
     scratch: Vec<sdrkit_core::Complex32>,
@@ -923,10 +947,12 @@ impl UsrpStream {
             rate: config.rate,
             reader: Some(reader),
             aux,
-            pending: [None, None],
+            pending: [VecDeque::new(), VecDeque::new()],
+            stats_base: RxStats::default(),
             last: [None, None],
             pending_gap: false,
             pending_seen: 0,
+            gap_spans: Vec::new(),
             ticks_per_sample,
             bytes: Vec::new(),
             scratch: Vec::new(),
@@ -939,20 +965,22 @@ impl UsrpStream {
         let paused_at = Instant::now();
         if let Some(mut r) = self.reader.take() {
             r.stop();
+            self.stats_base = add_stats(self.stats_base, r.stats());
+            *lock(&self.shared.counters) = self.stats_base;
         }
-        self.pending = [None, None];
+        self.pending = [VecDeque::new(), VecDeque::new()];
         self.last = [None, None];
         self.pending_gap = false;
         self.pending_seen = 0;
+        self.gap_spans.clear();
         self.shared.gate.mark_paused();
         loop {
             if ctx.stopping() || sink.closed() {
                 return Ok(false);
             }
-            if !self.shared.gate.wants_pause() {
+            if self.shared.gate.wait_pause_end(PAUSE_POLL) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
         if ctx.stopping() || sink.closed() {
             return Ok(false);
@@ -975,25 +1003,43 @@ impl UsrpStream {
     }
 
     fn update_stats(&self) {
-        let stats = self.reader.as_ref().map(|r| r.stats()).unwrap_or_default();
-        *lock(&self.shared.counters) = stats;
+        let current = self.reader.as_ref().map(|r| r.stats()).unwrap_or_default();
+        *lock(&self.shared.counters) = add_stats(self.stats_base, current);
     }
 
-    /// Samples missing before `buf` on its channel, from the device timestamps of two consecutive buffers.
-    fn timestamp_missing(&self, ch: usize, buf: &RxBuffer) -> u64 {
-        let Some((ts0, len0)) = self.last[ch] else {
-            return 0;
-        };
-        let Some(ts) = buf.timestamp else {
-            return 0;
-        };
+    /// Device-timestamp span missing before `buf` on its channel, from two consecutive buffers.
+    fn timestamp_gap(&self, ch: usize, buf: &RxBuffer) -> Option<(u64, u64)> {
+        let (ts0, len0) = self.last[ch]?;
+        let ts = buf.timestamp?;
         let step = u64::from(self.ticks_per_sample);
         let expected = ts0.saturating_add(len0 as u64 * step);
-        if ts > expected {
-            (ts - expected) / step
-        } else {
-            0
+        (ts > expected).then_some((expected, ts))
+    }
+
+    /// Samples in the device-timestamp span `[start, end)` that no earlier report covered, and records the span so
+    /// a second report over the same interval (an unpaired buffer dropped by `pair` after an overflow gap) is not
+    /// counted twice.
+    fn unreported_span(&mut self, start: u64, end: u64) -> u64 {
+        let step = u64::from(self.ticks_per_sample.max(1));
+        if end <= start {
+            return 0;
         }
+        let covered: u64 = self
+            .gap_spans
+            .iter()
+            .map(|&(s, e)| e.min(end).saturating_sub(s.max(start)))
+            .sum();
+        self.gap_spans.push((start, end));
+        self.gap_spans.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.gap_spans.len());
+        for &(s, e) in &self.gap_spans {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        self.gap_spans = merged;
+        (end - start - covered.min(end - start)) / step
     }
 
     /// Marks `samples` missing before the samples written next: a gap in the ring, counted as radio-side loss.
@@ -1040,8 +1086,12 @@ impl UsrpStream {
             return;
         }
         if self.pending_gap {
-            let missing = self.timestamp_missing(ch, &buf);
-            if missing > 0 {
+            let gap = self.timestamp_gap(ch, &buf);
+            if let Some((start, end)) = gap {
+                let missing = match self.layout {
+                    StreamLayout::Interleaved(_) => self.unreported_span(start, end),
+                    _ => (end - start) / u64::from(self.ticks_per_sample.max(1)),
+                };
                 self.report_gap(missing, sink);
                 self.pending_gap = false;
                 self.pending_seen = 0;
@@ -1070,52 +1120,82 @@ impl UsrpStream {
                 }
             }
             StreamLayout::Interleaved(_) => {
-                self.pending[ch] = Some(buf);
+                self.pending[ch].push_back(buf);
                 self.pair(sink);
             }
         }
     }
 
-    /// Writes pairs of channel A and channel B samples from `pending` into the one ring, in sample order.
+    /// Writes pairs of channel A and channel B samples from `pending` into the one ring, in sample order. Each
+    /// channel's buffers are consumed in arrival order, so a second buffer of one channel never overwrites the
+    /// first; a buffer whose samples all lie before the other channel's next buffer cannot pair and is counted as
+    /// lost.
     fn pair(&mut self, sink: &mut Sink) {
         let step = u64::from(self.ticks_per_sample.max(1));
         loop {
-            if self.pending[0].is_none() || self.pending[1].is_none() {
+            if self.pending[0].is_empty() || self.pending[1].is_empty() {
                 return;
             }
-            let mut a = match self.pending[0].take() {
-                Some(b) => b,
-                None => return,
-            };
-            let mut b = match self.pending[1].take() {
-                Some(b) => b,
-                None => return,
-            };
-            if let (Some(ta), Some(tb)) = (a.timestamp, b.timestamp) {
+            // Drop (as lost) a front buffer that ends at or before the other channel's front timestamp.
+            let ta = self.pending[0].front().and_then(|b| b.timestamp);
+            let tb = self.pending[1].front().and_then(|b| b.timestamp);
+            if let (Some(ta), Some(tb)) = (ta, tb) {
                 if ta < tb {
                     let skip = ((tb - ta) / step) as usize;
-                    if skip >= a.samples.len() {
-                        self.pending[1] = Some(b);
-                        return;
+                    let len = self.pending[0].front().map_or(0, |b| b.samples.len());
+                    if skip >= len {
+                        let a = self.pending[0].pop_front();
+                        if let Some(a) = a {
+                            let n = a.samples.len() as u64;
+                            let missing = match a.timestamp {
+                                Some(t) => self.unreported_span(t, t + n * step),
+                                None => n,
+                            };
+                            self.report_gap(missing, sink);
+                        }
+                        continue;
                     }
                     if skip > 0 {
+                        let a = self.pending[0].front_mut().expect("front buffer");
                         a.samples.drain(..skip);
                         a.timestamp = Some(ta + skip as u64 * step);
                     }
                 } else if tb < ta {
                     let skip = ((ta - tb) / step) as usize;
-                    if skip >= b.samples.len() {
-                        self.pending[0] = Some(a);
-                        return;
+                    let len = self.pending[1].front().map_or(0, |b| b.samples.len());
+                    if skip >= len {
+                        let b = self.pending[1].pop_front();
+                        if let Some(b) = b {
+                            let n = b.samples.len() as u64;
+                            let missing = match b.timestamp {
+                                Some(t) => self.unreported_span(t, t + n * step),
+                                None => n,
+                            };
+                            self.report_gap(missing, sink);
+                        }
+                        continue;
                     }
                     if skip > 0 {
+                        let b = self.pending[1].front_mut().expect("front buffer");
                         b.samples.drain(..skip);
                         b.timestamp = Some(tb + skip as u64 * step);
                     }
                 }
             }
+            let mut a = match self.pending[0].pop_front() {
+                Some(b) => b,
+                None => return,
+            };
+            let mut b = match self.pending[1].pop_front() {
+                Some(b) => b,
+                None => return,
+            };
+            let pair_ts = a.timestamp;
             let n = a.samples.len().min(b.samples.len());
             if n == 0 {
+                // Empty buffers stay at the front so nothing is silently dropped.
+                self.pending[0].push_front(a);
+                self.pending[1].push_front(b);
                 return;
             }
             self.scratch.clear();
@@ -1127,31 +1207,37 @@ impl UsrpStream {
             self.bytes.clear();
             sample::from_iq(SampleType::Cs16, &self.scratch, &mut self.bytes);
             sink.write(&self.bytes);
-            let mut more = false;
+            if let Some(ts) = pair_ts {
+                self.gap_spans.retain(|&(_, end)| end > ts);
+            }
             if a.samples.len() > n {
                 let tail = a.samples.split_off(n);
                 let ts = a.timestamp.map(|t| t + n as u64 * step);
-                self.pending[0] = Some(RxBuffer {
+                self.pending[0].push_front(RxBuffer {
                     channel: Channel::A,
                     timestamp: ts,
                     samples: tail,
                 });
-                more = true;
             }
             if b.samples.len() > n {
                 let tail = b.samples.split_off(n);
                 let ts = b.timestamp.map(|t| t + n as u64 * step);
-                self.pending[1] = Some(RxBuffer {
+                self.pending[1].push_front(RxBuffer {
                     channel: Channel::B,
                     timestamp: ts,
                     samples: tail,
                 });
-                more = true;
-            }
-            if !more {
-                return;
             }
         }
+    }
+}
+
+/// Adds the receive counters of two crate streams.
+fn add_stats(a: RxStats, b: RxStats) -> RxStats {
+    RxStats {
+        device_overflows: a.device_overflows + b.device_overflows,
+        lost_packets: a.lost_packets + b.lost_packets,
+        queue_drops: a.queue_drops + b.queue_drops,
     }
 }
 

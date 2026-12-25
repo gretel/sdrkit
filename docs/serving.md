@@ -77,7 +77,11 @@ SUBSYSTEM=="usb", ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="cc15", MODE="0660"
 # USRP B2xx: Ettus Research and NI
 SUBSYSTEM=="usb", ATTRS{idVendor}=="2500", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="3923", MODE="0660", TAG+="uaccess"
+# Cypress FX3 bootloader
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04b4", MODE="0660", TAG+="uaccess"
 ```
+
+The Cypress FX3 vendor is the unprogrammed board, which loads its firmware before it streams.
 
 Then run `sudo udevadm control --reload-rules` and plug the device in again. A dongle with other USB ids needs a line with its ids; `lsusb` prints them.
 

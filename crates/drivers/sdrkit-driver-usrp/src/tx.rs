@@ -301,9 +301,12 @@ struct Control {
     cyclic_next: u64,
     stop: bool,
     error: Option<DriverError>,
-    /// The fatal writer error was written into the source's results once.
-    reported_error: bool,
-    problem: Option<String>,
+    /// The latest fault report, kept across a re-arm until every poller has seen its generation.
+    last_fault: Option<String>,
+    /// The fault generation: incremented for each underflow, late start or fatal writer error reported.
+    fault_gen: u64,
+    /// True while the writer thread of this arm runs.
+    writer_running: bool,
     stats: TxStats,
 }
 
@@ -323,12 +326,18 @@ impl TxShared {
         }
     }
 
-    /// Prepares an arm: empties the queue and resets the burst state, keeping the counters.
+    /// Prepares an arm: empties the queue and resets the burst state, keeping the counters, fault generation and
+    /// latest fault report so a poller that has not seen it yet still reports it once.
     fn begin_arm(&self, capacity: usize) {
         let mut c = lock(&self.state);
         let stats = c.stats.clone();
+        let fault_gen = c.fault_gen;
+        let last_fault = c.last_fault.take();
         *c = Control {
             capacity: capacity.max(1),
+            fault_gen,
+            last_fault,
+            writer_running: true,
             stats,
             ..Control::default()
         };
@@ -345,10 +354,22 @@ impl TxShared {
         self.cv.notify_all();
     }
 
-    /// Closes the transmitter for good: the source stopped.
+    /// Closes the transmitter for good: the source stopped. Waits for the writer thread's cleanup when one runs.
     pub fn close(&self) {
+        let mut c = lock(&self.state);
         self.closed.store(true, Ordering::Release);
-        self.request_stop();
+        c.stop = true;
+        c.cyclic = None;
+        c.flush_fence = None;
+        c.queue.clear();
+        c.popped = c.pushed;
+        self.cv.notify_all();
+        while c.writer_running {
+            c = self
+                .cv
+                .wait(c)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 
     /// True after `close`.
@@ -356,32 +377,36 @@ impl TxShared {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// The latest transmit underflow or late report, if any.
-    pub fn problem(&self) -> Option<String> {
-        lock(&self.state).problem.clone()
+    /// Marks the writer thread finished after it disabled the chains, restored the receive port and released a
+    /// paused receive stream.
+    fn writer_exited(&self) {
+        let mut c = lock(&self.state);
+        c.writer_running = false;
+        self.cv.notify_all();
+    }
+
+    /// The latest fault report not yet reported to the poller that tracks `seen`, if the fault generation changed.
+    pub(crate) fn fault_report(&self, seen: &mut u64) -> Option<String> {
+        let c = lock(&self.state);
+        if *seen == c.fault_gen {
+            return None;
+        }
+        *seen = c.fault_gen;
+        c.last_fault.clone()
     }
 
     fn fail(&self, e: DriverError) {
         let mut c = lock(&self.state);
         if c.error.is_none() {
+            c.last_fault = Some(e.to_string());
             c.error = Some(e);
+            c.fault_gen = c.fault_gen.wrapping_add(1);
         }
         self.cv.notify_all();
     }
 
     fn error(&self) -> Option<DriverError> {
         lock(&self.state).error.clone()
-    }
-
-    /// The fatal writer error, to report once: the first call returns it and later calls return `None`.
-    pub(crate) fn take_error_report(&self) -> Option<DriverError> {
-        let mut c = lock(&self.state);
-        if c.reported_error {
-            return None;
-        }
-        let e = c.error.clone()?;
-        c.reported_error = true;
-        Some(e)
     }
 }
 
@@ -418,8 +443,18 @@ struct Writer {
     late_in_burst: bool,
 }
 
+/// Clears `writer_running` when the writer thread leaves [`Writer::run`], including on unwind.
+struct WriterExit(Arc<TxShared>);
+
+impl Drop for WriterExit {
+    fn drop(&mut self) {
+        self.0.writer_exited();
+    }
+}
+
 impl Writer {
     fn run(mut self) {
+        let _exit = WriterExit(self.sh.clone());
         let result = self.stream();
         if let Some(feed) = self.feed.take() {
             let _ = self.finish_feed(feed);
@@ -564,7 +599,9 @@ impl Writer {
         if fault == Fault::Underflow {
             c.stats.underruns += 1;
         }
-        c.problem = Some(fault.text().into());
+        let text = fault.text();
+        c.last_fault = Some(text.into());
+        c.fault_gen = c.fault_gen.wrapping_add(1);
         self.shared.tx_faults.fetch_add(1, Ordering::Relaxed);
         self.sh.cv.notify_all();
     }
@@ -633,6 +670,7 @@ pub(crate) struct UsrpTransmitter {
     full_duplex: bool,
     channels: Vec<Channel>,
     writer: Option<JoinHandle<()>>,
+    seen_fault: u64,
     since: Option<Instant>,
 }
 
@@ -674,6 +712,7 @@ impl UsrpTransmitter {
                 full_duplex,
                 channels,
                 writer: None,
+                seen_fault: 0,
                 since: None,
             },
             sh,
@@ -845,6 +884,7 @@ impl Transmitter for UsrpTransmitter {
                 if half {
                     self.shared.gate.release_pause();
                 }
+                self.sh.writer_exited();
                 Err(DriverError::Thread)
             }
         }
@@ -1058,14 +1098,7 @@ impl Transmitter for UsrpTransmitter {
     }
 
     fn poll(&mut self, results: &mut Results) {
-        let c = lock(&self.sh.state);
-        let text = c
-            .error
-            .as_ref()
-            .map(|e| e.to_string())
-            .or_else(|| c.problem.clone());
-        drop(c);
-        if let Some(line) = text {
+        if let Some(line) = self.sh.fault_report(&mut self.seen_fault) {
             results.problem(&line);
         }
     }

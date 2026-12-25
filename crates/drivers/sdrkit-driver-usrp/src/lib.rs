@@ -30,15 +30,15 @@ pub use tx::{TxAntenna, TxGainMode, UsrpTxSetting, TX_ANTENNA, TX_GAIN2, TX_GAIN
 use crate::error::device_error;
 use crate::link::{
     identity_name, product_name, speed_text, Board, Facts, RadioShared, RestartKey, RxConfig,
-    UsrpBoard, UsrpRadio, MAX_GAIN_DB, MAX_RATE_1CH_HZ, MAX_RATE_2CH_HZ,
+    UsrpBoard, UsrpRadio, MAX_GAIN_DB, MAX_RATE_1CH_HZ,
 };
 use sdrkit_core::publish::field;
 use sdrkit_core::settings::Setting;
 use sdrkit_core::{CommandId, Declare, Field, Published, Record, Results, SettingSet, Values};
 use sdrkit_driver_core::runner::{Notices, Opener, RunnerConfig, RunnerHooks, StreamRunner};
 use sdrkit_driver_core::{
-    AddressPart, Capabilities, Doing, DriverDescriptor, DriverError, Link, LossReport, Opens, Polled,
-    Retuned, RingWriter, Source, SourceDriver, Started, StreamFormat, StreamLayout, Syntax,
+    own_id, AddressPart, Capabilities, Doing, DriverDescriptor, DriverError, Link, LossReport, Opens,
+    Polled, Retuned, RingWriter, Source, SourceDriver, Started, StreamFormat, StreamLayout, Syntax,
     Transmitter,
 };
 use sdrkit_driver_usb::{UsbBus, UsbDeviceInfo};
@@ -325,9 +325,9 @@ const IQ_CF32: StreamFormat = StreamFormat {
     kind: Kind::Iq,
     sample: SampleType::Cf32,
     min_rate_hz: link::MIN_RATE_HZ,
-    // A two-channel board drives both transmit channels, so its top rate is the two-channel limit;
-    // a single-channel board can reach the one-channel limit through `tx_limits()`.
-    max_rate_hz: MAX_RATE_2CH_HZ,
+    // The static bound is the one-channel limit; `tx_limits()` caps a two-channel board at the
+    // two-channel limit.
+    max_rate_hz: MAX_RATE_1CH_HZ,
     channels: 1,
 };
 
@@ -364,12 +364,17 @@ static DESCRIPTOR: DriverDescriptor = DriverDescriptor {
 type BoardOpener =
     Arc<dyn Fn(&UsbDeviceInfo, &Values) -> Result<Arc<dyn Board>, DriverError> + Send + Sync>;
 
+/// The selected device and facts of the last open board: the images validation also works after a stop, when
+/// the runner no longer holds a board.
+type Opened = Arc<Mutex<Option<(Facts, UsbDeviceInfo)>>>;
+
 /// One opening of a board: the bus, the board opener, the shared state and the selector (pinned after the first open).
 struct Ctx {
     bus: Arc<dyn UsbBus>,
     opener: BoardOpener,
     shared: Arc<RadioShared>,
     wanted: Mutex<Selector>,
+    opened: Opened,
 }
 
 /// The USRP B2xx driver on one USB bus.
@@ -407,11 +412,13 @@ impl SourceDriver for UsrpDriver {
     fn open(&self, address: &str, values: &Values) -> Result<Box<dyn Source>, DriverError> {
         let sel = Selector::parse(address)?;
         let shared = Arc::new(RadioShared::new(Arc::new(Mutex::new(None))));
+        let opened = Arc::new(Mutex::new(None));
         let ctx = Arc::new(Ctx {
             bus: self.bus.clone(),
             opener: self.opener.clone(),
             shared: shared.clone(),
             wanted: Mutex::new(sel),
+            opened: opened.clone(),
         });
         let c = ctx.clone();
         let opener: Opener<UsrpRadio> =
@@ -429,6 +436,8 @@ impl SourceDriver for UsrpDriver {
             layout,
             shared,
             tx: None,
+            tx_seen_fault: 0,
+            opened,
         }))
     }
 
@@ -456,12 +465,12 @@ fn open_real_board(
     info: &UsbDeviceInfo,
     values: &Values,
 ) -> Result<Arc<dyn Board>, DriverError> {
-    let dir = images::resolve(values.get(&IMAGES));
+    let images = values.get(&IMAGES);
     let mut info = info.clone();
     if usrp_b2xx::boot::needs_firmware(&info)
         || select::is_bootloader(info.vendor_id, info.product_id)
     {
-        let firmware = images::read_firmware(&dir)?;
+        let firmware = images::load_firmware(images)?;
         let re = usrp_b2xx::boot::boot(bus, &info, &firmware).map_err(device_error)?;
         let list = bus
             .devices()
@@ -469,7 +478,7 @@ fn open_real_board(
         info = select::find(&list, &Selector::pinned(&re)).unwrap_or(re);
     }
     let identity = usrp_b2xx::Device::probe_identity(bus, &info).map_err(device_error)?;
-    let bitstream = images::read_bitstream(&dir, identity.product)?;
+    let bitstream = images::load_bitstream(images, identity.product)?;
     let device = usrp_b2xx::Device::open(bus, &info, &bitstream).map_err(device_error)?;
     Ok(Arc::new(UsrpBoard { device, info }))
 }
@@ -488,6 +497,7 @@ fn open_radio(
     let info = select::find(&list, &sel)?;
     let board = (ctx.opener)(&info, values)?;
     let facts = board.facts();
+    *lock(&ctx.opened) = Some((facts.clone(), info.clone()));
     let name = identity_name(&facts.identity);
     notices.log(format!(
         "USRP {}: firmware {}.{}, FPGA {}.{}, serial {}",
@@ -521,13 +531,7 @@ impl std::fmt::Debug for UsrpHooks {
 impl RunnerHooks for UsrpHooks {
     fn restart_needed(&self, values: &Values) -> bool {
         let key = RestartKey::of(values);
-        let mut cur = lock(&self.shared.restart);
-        if *cur == key {
-            false
-        } else {
-            *cur = key;
-            true
-        }
+        *lock(&self.shared.restart) != key
     }
 
     fn extra_loss(&self) -> (u64, u64) {
@@ -541,6 +545,8 @@ struct UsrpSource {
     layout: StreamLayout,
     shared: Arc<RadioShared>,
     tx: Option<Arc<tx::TxShared>>,
+    tx_seen_fault: u64,
+    opened: Opened,
 }
 
 impl Source for UsrpSource {
@@ -591,8 +597,26 @@ impl Source for UsrpSource {
     }
 
     fn apply(&mut self, values: &Values) -> Result<Retuned, DriverError> {
-        if let Some(facts) = self.shared.board().map(|b| b.facts()) {
+        let opened = lock(&self.opened).clone();
+        let facts = self
+            .shared
+            .board()
+            .map(|b| b.facts())
+            .or_else(|| opened.as_ref().map(|(facts, _)| facts.clone()));
+        if let Some(facts) = facts {
             RxConfig::from_values(values, &facts)?;
+            let images = values.get(&IMAGES).trim();
+            if images != self.shared.rx_config().images {
+                let firmware = opened.as_ref().is_some_and(|(_, info)| {
+                    usrp_b2xx::boot::needs_firmware(info)
+                        || is_bootloader(info.vendor_id, info.product_id)
+                });
+                if images::check_images(images, facts.identity.product, firmware).is_err() {
+                    return Err(DriverError::Refused {
+                        id: own_id(UsrpSetting::Images),
+                    });
+                }
+            }
         }
         let r = self.runner.apply(values)?;
         if r == Retuned::NeedsRestart {
@@ -602,10 +626,10 @@ impl Source for UsrpSource {
     }
 
     fn stop(&mut self) {
+        self.runner.stop();
         if let Some(t) = self.tx.take() {
             t.close();
         }
-        self.runner.stop();
         lock(&self.shared.aux).take();
         lock(&self.shared.aux_stats).take();
     }
@@ -621,9 +645,7 @@ impl Source for UsrpSource {
     fn poll(&mut self, results: &mut Results) -> Polled {
         let polled = self.runner.poll(results);
         if let Some(t) = self.tx.as_ref() {
-            if let Some(e) = t.take_error_report() {
-                results.problem(&e.to_string());
-            } else if let Some(line) = t.problem() {
+            if let Some(line) = t.fault_report(&mut self.tx_seen_fault) {
                 results.problem(&line);
             }
         }
@@ -657,6 +679,7 @@ impl Source for UsrpSource {
         })?;
         let (t, shared) = tx::UsrpTransmitter::open(board, self.shared.clone(), values)?;
         self.tx = Some(shared);
+        self.tx_seen_fault = 0;
         Ok(Box::new(t))
     }
 

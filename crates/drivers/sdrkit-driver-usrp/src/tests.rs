@@ -1,7 +1,7 @@
 //! Tests without hardware: the settings schema, capabilities, layout, the receive worker on a fake board, live
 //! changes, restarts and the readings.
 
-use crate::link::{Board, Facts, RxConfig, RxRead, TxFeed};
+use crate::link::{Board, Facts, RxConfig, RxGate, RxRead, TxFeed};
 use crate::{
     Receivers, UsrpDriver, UsrpSetting, UsrpTxSetting, ANTENNA, DC_REMOVAL, GAIN2, GAIN_MODE,
     GAIN_MODE2, IMAGES, READINGS, RECEIVERS,
@@ -201,6 +201,9 @@ impl TxFeed for FakeTx {
     fn send(&mut self, iq: &[&[Complex32]]) -> Result<(), DeviceError> {
         let mut st = lock(&self.state);
         st.tx_sends.push(iq.iter().map(|ch| ch.to_vec()).collect());
+        if std::mem::replace(&mut st.tx_send_panic, false) {
+            panic!("fake transmit panic");
+        }
         if let Some(e) = st.tx_send_error.take() {
             return Err(e);
         }
@@ -239,6 +242,7 @@ struct FakeState {
     tx_sends: Vec<Vec<Vec<Complex32>>>,
     tx_finishes: usize,
     tx_send_error: Option<DeviceError>,
+    tx_send_panic: bool,
     tx_finish_error: Option<DeviceError>,
     tx_finish_delay: Duration,
     tx_start_error: Option<DeviceError>,
@@ -268,6 +272,7 @@ impl FakeBoard {
                 tx_sends: Vec::new(),
                 tx_finishes: 0,
                 tx_send_error: None,
+                tx_send_panic: false,
                 tx_finish_error: None,
                 tx_finish_delay: Duration::ZERO,
                 tx_start_error: None,
@@ -306,6 +311,10 @@ impl FakeBoard {
 
     fn inject_send_error(&self, e: DeviceError) {
         lock(&self.state).tx_send_error = Some(e);
+    }
+
+    fn inject_send_panic(&self) {
+        lock(&self.state).tx_send_panic = true;
     }
 
     fn inject_finish_error(&self, e: DeviceError) {
@@ -469,6 +478,20 @@ fn read_iq(r: &mut RingReader, n: usize) -> Vec<Complex32> {
     out
 }
 
+fn temp_images(tag: &str, product: Option<Product>, firmware: bool) -> std::path::PathBuf {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tmp");
+    let dir = root.join(format!("usrp-tests-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    if let Some(p) = product {
+        std::fs::write(dir.join(crate::images::bitstream_file(p)), b"fpga").unwrap();
+    }
+    if firmware {
+        std::fs::write(dir.join(crate::images::FIRMWARE_FILE), b"fw").unwrap();
+    }
+    dir
+}
+
 fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(5);
     while !f() {
@@ -531,7 +554,7 @@ fn the_settings_schema_has_the_expected_keys_defaults_and_choices() {
     assert!(desc.addresses.iter().any(|a| a.starts_with("usb:usrp:")));
     assert_eq!(desc.produces[0].sample, SampleType::Cs16);
     assert_eq!(desc.accepts[0].sample, SampleType::Cf32);
-    assert_eq!(desc.accepts[0].max_rate_hz, MAX_RATE_2CH_HZ);
+    assert_eq!(desc.accepts[0].max_rate_hz, MAX_RATE_1CH_HZ);
     assert!(READINGS.iter().any(|f| f.key() == "rx_alignment"));
     assert_eq!(UsrpSetting::SETTINGS.len(), 7);
 }
@@ -687,6 +710,63 @@ fn separate_layout_writes_each_channel_to_its_own_ring() {
 }
 
 #[test]
+fn a_refused_start_keeps_the_running_second_ring_and_stats() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let rx = board.rx();
+    let v = values(&[
+        ("receivers", Value::Choice(1)),
+        ("rate", Value::Hz(1e6)),
+    ]);
+    let mut src = open_source(bus, board.clone(), &v);
+    let (w1, mut r1) = ring(1 << 20, SampleType::Cs16);
+    let (w2, mut r2) = ring(1 << 20, SampleType::Cs16);
+    src.start_streams(vec![w1, w2]).unwrap();
+    let a0 = vec![Complex32::new(0.25, 0.25); 4];
+    let b0 = vec![Complex32::new(-0.25, 0.25); 4];
+    rx.push_buffer(Channel::A, Some(0), a0.clone());
+    rx.push_buffer(Channel::B, Some(0), b0.clone());
+    assert_eq!(read_bytes(&mut r1, cs16(&a0).len()), cs16(&a0));
+    assert_eq!(read_bytes(&mut r2, cs16(&b0).len()), cs16(&b0));
+
+    let (w3, r3) = ring(1 << 20, SampleType::Cs16);
+    let (w4, r4) = ring(1 << 20, SampleType::Cs16);
+    let e = src.start_streams(vec![w3, w4]).unwrap_err();
+    assert!(
+        matches!(e, DriverError::NotNow { state: sdrkit_driver_core::Doing::Running }),
+        "{e:?}"
+    );
+
+    // The old second ring still receives samples; the refused rings get none.
+    let a1 = vec![Complex32::new(0.5, -0.25); 4];
+    let b1 = vec![Complex32::new(-0.5, -0.25); 4];
+    rx.push_buffer(Channel::A, Some(4), a1.clone());
+    rx.push_buffer(Channel::B, Some(4), b1.clone());
+    assert_eq!(read_bytes(&mut r1, cs16(&a1).len()), cs16(&a1));
+    assert_eq!(read_bytes(&mut r2, cs16(&b1).len()), cs16(&b1));
+    assert_eq!(r3.available(), 0, "the refused third ring receives nothing");
+    assert_eq!(r4.available(), 0, "the refused fourth ring receives nothing");
+
+    // The old second ring's stats were restored: a live DC removal change reaches that ring.
+    let off = values(&[
+        ("receivers", Value::Choice(1)),
+        ("rate", Value::Hz(1e6)),
+        ("dc_removal", Value::Bool(false)),
+    ]);
+    assert!(matches!(src.apply(&off), Ok(Retuned::Live(_))));
+    let b2 = vec![Complex32::new(-0.25, 0.25); 4];
+    rx.push_buffer(Channel::B, Some(8), b2);
+    let out = read_iq(&mut r2, 4);
+    for x in &out {
+        assert!(
+            (x.re + 0.25).abs() < 1e-3 && (x.im - 0.25).abs() < 1e-3,
+            "DC removal is off on the restored second ring: {x}"
+        );
+    }
+    src.stop();
+}
+
+#[test]
 fn two_channel_gains_and_modes_follow_channel_one_by_default() {
     let board = FakeBoard::b210();
     let bus = fake_bus(Product::B210, "BADC10E");
@@ -731,6 +811,67 @@ fn interleaved_layout_pairs_channel_buffers_in_order() {
     let want = cs16(&pairs);
     assert_eq!(read_bytes(&mut r, want.len()), want);
     assert!(board.calls().contains(&Call::StartRx(vec![Channel::A, Channel::B])));
+    src.stop();
+}
+
+#[test]
+fn interleaved_layout_keeps_a_second_channel_buffer_and_counts_the_unpaired_one_as_lost() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let rx = board.rx();
+    let a1 = vec![Complex32::new(0.125, 0.125); 2];
+    let a2 = vec![Complex32::new(0.25, -0.25); 2];
+    let b1 = vec![Complex32::new(-0.25, 0.25); 2];
+    // A1, then A2 before the matching B buffer: A1 must not be overwritten away silently.
+    rx.push_buffer(Channel::A, Some(100), a1);
+    rx.push_buffer(Channel::A, Some(102), a2.clone());
+    rx.push_buffer(Channel::B, Some(102), b1.clone());
+    let v = values(&[
+        ("receivers", Value::Choice(2)),
+        ("rate", Value::Hz(2e6)),
+    ]);
+    let mut src = open_source(bus, board.clone(), &v);
+    let (w, mut r) = ring(1 << 22, SampleType::Cs16);
+    src.start(w).unwrap();
+    let pairs = vec![a2[0], b1[0], a2[1], b1[1]];
+    let want = cs16(&pairs);
+    assert_eq!(read_bytes(&mut r, want.len()), want);
+    // A1 has no B partner: two missing samples, counted as four interleaved ring samples.
+    let loss = src.loss().unwrap();
+    assert_eq!(loss.radio_lost, 4, "{loss:?}");
+    src.stop();
+}
+
+#[test]
+fn interleaved_overflow_with_a_missing_channel_buffer_is_counted_once() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let rx = board.rx();
+    let a1 = vec![Complex32::new(0.25, -0.25); 2];
+    let b1 = vec![Complex32::new(-0.25, 0.25); 2];
+    let a2 = vec![Complex32::new(0.125, 0.125); 2];
+    let b2 = vec![Complex32::new(-0.125, 0.125); 2];
+    let b3 = vec![Complex32::new(-0.25, -0.25); 2];
+    rx.push_buffer(Channel::A, Some(100), a1.clone());
+    rx.push_buffer(Channel::B, Some(100), b1.clone());
+    rx.push_overflow();
+    // Channel A loses the [102, 104) buffer while channel B still delivers it.
+    rx.push_buffer(Channel::B, Some(102), b2);
+    rx.push_buffer(Channel::A, Some(104), a2.clone());
+    rx.push_buffer(Channel::B, Some(104), b3.clone());
+    let v = values(&[
+        ("receivers", Value::Choice(2)),
+        ("rate", Value::Hz(2e6)),
+    ]);
+    let mut src = open_source(bus, board.clone(), &v);
+    let (w, mut r) = ring(1 << 22, SampleType::Cs16);
+    src.start(w).unwrap();
+    let pairs = vec![a1[0], b1[0], a1[1], b1[1], a2[0], b3[0], a2[1], b3[1]];
+    let want = cs16(&pairs);
+    assert_eq!(read_bytes(&mut r, want.len()), want);
+    // Two lost pairs (two samples per channel) are four interleaved ring samples, counted once.
+    let loss = src.loss().unwrap();
+    assert_eq!(loss.radio_lost, 4, "{loss:?}");
     src.stop();
 }
 
@@ -870,14 +1011,124 @@ fn rate_receivers_and_images_changes_need_a_restart() {
     assert!(board.calls().contains(&Call::StartRx(vec![Channel::A, Channel::B])));
 
     // An images change needs a restart too.
+    let images = temp_images("restart", Some(Product::B210), false);
     let new_images = values(&[
         ("receivers", Value::Choice(1)),
         ("rate", Value::Hz(2e6)),
         ("centre_hz", Value::Hz(100e6)),
         ("gain", Value::F64(40.0)),
-        ("images", Value::Text("/tmp/usrp-images".into())),
+        ("images", Value::Text(images.to_str().unwrap().into())),
     ]);
     assert_eq!(src.apply(&new_images).unwrap(), Retuned::NeedsRestart);
+    src.stop();
+    let _ = std::fs::remove_dir_all(&images);
+}
+
+#[test]
+fn two_changes_before_a_restart_are_both_accepted() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let base = values(&[
+        ("receivers", Value::Choice(0)),
+        ("rate", Value::Hz(1e6)),
+        ("centre_hz", Value::Hz(100e6)),
+        ("gain", Value::F64(30.0)),
+    ]);
+    let driver = UsrpDriver::with_opener(Arc::new(bus) as Arc<dyn UsbBus>, opener(board.clone()));
+    let mut src = driver.open("usrp:", &base).unwrap();
+    let (w, _r) = ring(64, SampleType::Cs16);
+    src.start(w).unwrap();
+    let faster = values(&[
+        ("receivers", Value::Choice(0)),
+        ("rate", Value::Hz(2e6)),
+        ("centre_hz", Value::Hz(100e6)),
+        ("gain", Value::F64(30.0)),
+    ]);
+    assert_eq!(src.apply(&faster).unwrap(), Retuned::NeedsRestart);
+    let faster_gain = values(&[
+        ("receivers", Value::Choice(0)),
+        ("rate", Value::Hz(2e6)),
+        ("centre_hz", Value::Hz(100e6)),
+        ("gain", Value::F64(45.0)),
+    ]);
+    assert_eq!(src.apply(&faster_gain).unwrap(), Retuned::NeedsRestart);
+    src.stop();
+    let (w, _r) = ring(64, SampleType::Cs16);
+    let started = src.start(w).unwrap();
+    assert_eq!(started.rate_hz, 2e6);
+    assert!(board.calls().contains(&Call::Rate(2e6)));
+    assert!(board.calls().contains(&Call::Gain(Channel::A, 45.0)));
+    src.stop();
+}
+
+#[test]
+fn bad_images_are_refused_without_stopping_a_running_stream() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let rx = board.rx();
+    let base = values(&[
+        ("receivers", Value::Choice(1)),
+        ("rate", Value::Hz(1e6)),
+        ("centre_hz", Value::Hz(100e6)),
+        ("gain", Value::F64(30.0)),
+    ]);
+    let mut src = open_source(bus, board.clone(), &base);
+    let (w1, mut r1) = ring(1 << 20, SampleType::Cs16);
+    let (w2, mut r2) = ring(1 << 20, SampleType::Cs16);
+    src.start_streams(vec![w1, w2]).unwrap();
+
+    let images = temp_images("missing-bitstream", None, true);
+    let bad = values(&[
+        ("receivers", Value::Choice(1)),
+        ("rate", Value::Hz(1e6)),
+        ("centre_hz", Value::Hz(100e6)),
+        ("gain", Value::F64(30.0)),
+        ("images", Value::Text(images.to_str().unwrap().into())),
+    ]);
+    let calls = board.calls().len();
+    let e = src.apply(&bad).unwrap_err();
+    assert!(
+        matches!(e, DriverError::Refused { id } if id == own_id(UsrpSetting::Images)),
+        "{e:?}"
+    );
+    assert_eq!(src.link(), Link::Up);
+    assert_eq!(board.calls().len(), calls, "no board call on the refused change");
+    let a = vec![Complex32::new(0.25, 0.25); 4];
+    let b = vec![Complex32::new(-0.25, 0.25); 4];
+    rx.push_buffer(Channel::A, Some(0), a.clone());
+    rx.push_buffer(Channel::B, Some(0), b.clone());
+    assert_eq!(read_bytes(&mut r1, cs16(&a).len()), cs16(&a));
+    assert_eq!(read_bytes(&mut r2, cs16(&b).len()), cs16(&b));
+    let _ = std::fs::remove_dir_all(&images);
+    src.stop();
+}
+
+#[test]
+fn images_need_firmware_when_the_board_needs_it() {
+    let board = FakeBoard::b210();
+    let bus = FakeUsb::from_text(
+        "sdrkit-usb 1\ndevice 1 04b4:00f3 bus=\"1\" ports=1 speed=high\n",
+    )
+    .unwrap();
+    let base = values(&[
+        ("receivers", Value::Choice(0)),
+        ("rate", Value::Hz(1e6)),
+    ]);
+    let mut src = open_source(bus, board, &base);
+    let images = temp_images("bootloader", Some(Product::B210), false);
+    let without_fw = values(&[
+        ("receivers", Value::Choice(0)),
+        ("rate", Value::Hz(1e6)),
+        ("images", Value::Text(images.to_str().unwrap().into())),
+    ]);
+    let e = src.apply(&without_fw).unwrap_err();
+    assert!(
+        matches!(e, DriverError::Refused { id } if id == own_id(UsrpSetting::Images)),
+        "{e:?}"
+    );
+    std::fs::write(images.join(crate::images::FIRMWARE_FILE), b"fw").unwrap();
+    assert_eq!(src.apply(&without_fw).unwrap(), Retuned::NeedsRestart);
+    let _ = std::fs::remove_dir_all(&images);
     src.stop();
 }
 
@@ -1710,6 +1961,93 @@ fn half_duplex_pauses_receive_and_resumes_after_disarm() {
 }
 
 #[test]
+fn loss_counters_survive_a_half_duplex_pause() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let rx = board.rx();
+    let v = values(&[("rate", Value::Hz(1e6))]);
+    let mut src = open_source(bus, board.clone(), &v);
+    let desc = UsrpDriver::new(Arc::new(sdrkit_driver_usb::NoUsb)).descriptor();
+    let counters = |src: &mut dyn Source| {
+        let mut res = sdrkit_core::Results::new(desc.decl().results().clone());
+        src.poll(&mut res);
+        let f = res.fields();
+        (
+            f.get(&crate::DEVICE_OVERFLOWS).unwrap_or(0),
+            f.get(&crate::LOST_PACKETS).unwrap_or(0),
+            f.get(&crate::QUEUE_DROPS).unwrap_or(0),
+        )
+    };
+    let (w, _r) = ring(1 << 20, SampleType::Cs16);
+    src.start(w).unwrap();
+    wait_for("receive stream open", || lock(&board.state).rx_open);
+    rx.push_overflow();
+    rx.push_lost_packet();
+    rx.set_queue_drops(3);
+    wait_for("first counters published", || {
+        counters(src.as_mut()) == (1, 1, 3)
+    });
+    let tv = tx_values(src.as_ref(), &[("tx_frequency", Value::Hz(915e6))]);
+    let mut tx = src.transmitter(&tv).unwrap();
+    tx.arm().unwrap();
+    let iq = vec![Complex32::new(0.25, 0.25); 16];
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 16);
+    tx.flush().unwrap();
+    assert!(tx.drain(Duration::from_secs(2)));
+    let rx_starts = board
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, Call::StartRx(_)))
+        .count();
+    tx.disarm();
+    wait_for("receive resumed after transmit", || {
+        board
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, Call::StartRx(_)))
+            .count()
+            > rx_starts
+            && lock(&board.state).rx_open
+    });
+    // The new crate stream starts with fresh counters; the totals carry the old ones.
+    rx.push_overflow();
+    rx.push_lost_packet();
+    rx.set_queue_drops(2);
+    wait_for("totals across the pause", || {
+        counters(src.as_mut()) == (2, 2, 5)
+    });
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn a_paused_worker_waits_on_the_gate_and_wakes_when_the_pause_ends() {
+    let gate = Arc::new(RxGate::default());
+    gate.rx_begin();
+    let asker = {
+        let gate = gate.clone();
+        std::thread::spawn(move || gate.request_pause())
+    };
+    wait_for("pause requested", || gate.tx_active());
+    gate.mark_paused();
+    asker.join().unwrap();
+    // While paused, a wait reports the pause is still on.
+    assert!(!gate.wait_pause_end(Duration::from_millis(5)));
+    let waiter = {
+        let gate = gate.clone();
+        std::thread::spawn(move || gate.wait_pause_end(Duration::from_secs(30)))
+    };
+    let released = Instant::now();
+    gate.release_pause();
+    assert!(waiter.join().unwrap(), "the waiter sees the pause ended");
+    assert!(
+        released.elapsed() < Duration::from_secs(1),
+        "woken by release_pause, not its timeout: {:?}",
+        released.elapsed()
+    );
+}
+
+#[test]
 fn a_failed_arm_disables_transmit_restores_the_receive_port_and_resumes_receive() {
     let board = FakeBoard::b210();
     let bus = fake_bus(Product::B210, "BADC10E");
@@ -2089,4 +2427,245 @@ fn stopping_the_source_closes_the_transmitter() {
     assert!(tx.arm().is_err());
     assert!(tx.push(&[Complex32::default(); 1], Duration::ZERO).is_err());
     drop(tx);
+}
+
+#[test]
+fn stopping_the_source_waits_for_transmit_cleanup() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    board.set_finish_delay(Duration::from_millis(150));
+    tx.arm().unwrap();
+    let iq = vec![Complex32::new(0.25, 0.25); 8];
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    tx.flush().unwrap();
+    wait_for("the burst finish to start", || board.tx_finishes() >= 1);
+    let before = board.calls().len();
+    let began = Instant::now();
+    src.stop();
+    assert!(
+        began.elapsed() >= Duration::from_millis(50),
+        "stop waits for the burst and cleanup: {:?}",
+        began.elapsed()
+    );
+    let calls = &board.calls()[before..];
+    assert!(
+        calls.contains(&Call::TxChannels(vec![])),
+        "transmit chains are disabled before stop returns: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| matches!(c, Call::Port(Channel::A, RxPort::Rx2))),
+        "receive port restored before stop returns: {calls:?}"
+    );
+    drop(tx);
+}
+
+#[test]
+fn a_transmit_fault_is_reported_once_per_poller() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    board.inject_send_error(DeviceError::Underflow);
+    tx.arm().unwrap();
+    let iq = vec![Complex32::new(0.25, 0.25); 8];
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    tx.flush().unwrap();
+    assert!(tx.drain(Duration::from_secs(2)));
+
+    let mut tx_res = empty_results();
+    tx.poll(&mut tx_res);
+    tx.poll(&mut tx_res);
+    let reports = tx_res
+        .log_lines()
+        .iter()
+        .filter(|l| l.contains("underflow"))
+        .count();
+    assert_eq!(
+        reports, 1,
+        "the transmitter reports the fault once: {:?}",
+        tx_res.log_lines()
+    );
+
+    let desc = UsrpDriver::new(Arc::new(sdrkit_driver_usb::NoUsb)).descriptor();
+    let mut src_res = sdrkit_core::Results::new(desc.decl().results().clone());
+    src.poll(&mut src_res);
+    src.poll(&mut src_res);
+    let reports = src_res
+        .log_lines()
+        .iter()
+        .filter(|l| l.contains("underflow"))
+        .count();
+    assert_eq!(
+        reports, 1,
+        "the source reports the fault once: {:?}",
+        src_res.log_lines()
+    );
+    tx.disarm();
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn a_fault_raised_before_rearm_is_still_reported_once() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    board.inject_send_error(DeviceError::Underflow);
+    tx.arm().unwrap();
+    let iq = vec![Complex32::new(0.25, 0.25); 8];
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    tx.flush().unwrap();
+    assert!(tx.drain(Duration::from_secs(2)));
+
+    // The fault is raised and the transmitter is re-armed before either poller looks at it.
+    tx.disarm();
+    tx.arm().unwrap();
+    let mut res = empty_results();
+    tx.poll(&mut res);
+    tx.poll(&mut res);
+    let reports = res
+        .log_lines()
+        .iter()
+        .filter(|l| l.contains("underflow"))
+        .count();
+    assert_eq!(
+        reports, 1,
+        "the fault survives a re-arm and is reported once: {:?}",
+        res.log_lines()
+    );
+    tx.disarm();
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn a_fatal_error_does_not_survive_rearm_and_a_new_fatal_error_is_reported() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    board.inject_send_error(DeviceError::Protocol("first fatal"));
+    tx.arm().unwrap();
+    let iq = vec![Complex32::new(0.25, 0.25); 8];
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    wait_for("the first writer error", || tx.push(&iq, Duration::ZERO).is_err());
+
+    // The transmitter poller sees the first fatal error; the source poller has not yet.
+    let mut tx_res = empty_results();
+    tx.poll(&mut tx_res);
+    tx.poll(&mut tx_res);
+    let reports = tx_res
+        .log_lines()
+        .iter()
+        .filter(|l| l.contains("first fatal"))
+        .count();
+    assert_eq!(reports, 1, "the transmitter reports the first fatal error once: {:?}", tx_res.log_lines());
+
+    tx.disarm();
+    tx.arm().unwrap();
+
+    let desc = UsrpDriver::new(Arc::new(sdrkit_driver_usb::NoUsb)).descriptor();
+    let mut src_res = sdrkit_core::Results::new(desc.decl().results().clone());
+    src.poll(&mut src_res);
+    src.poll(&mut src_res);
+    let reports = src_res
+        .log_lines()
+        .iter()
+        .filter(|l| l.contains("first fatal"))
+        .count();
+    assert_eq!(
+        reports, 1,
+        "the source still reports the pre-rearm fault once: {:?}",
+        src_res.log_lines()
+    );
+    tx.poll(&mut tx_res);
+    let reports = tx_res
+        .log_lines()
+        .iter()
+        .filter(|l| l.contains("first fatal"))
+        .count();
+    assert_eq!(
+        reports, 1,
+        "the transmitter does not repeat the pre-rearm fault: {:?}",
+        tx_res.log_lines()
+    );
+
+    // The arm no longer returns the old fatal error and works.
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    tx.flush().unwrap();
+    assert!(tx.drain(Duration::from_secs(2)));
+
+    // A new fatal error is stored and reported with a new generation.
+    board.inject_send_error(DeviceError::Protocol("second fatal"));
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    wait_for("the second writer error", || tx.push(&iq, Duration::ZERO).is_err());
+    src.poll(&mut src_res);
+    src.poll(&mut src_res);
+    let reports = src_res
+        .log_lines()
+        .iter()
+        .filter(|l| l.contains("second fatal"))
+        .count();
+    assert_eq!(
+        reports, 1,
+        "the new fatal error is reported once: {:?}",
+        src_res.log_lines()
+    );
+    let reports = src_res
+        .log_lines()
+        .iter()
+        .filter(|l| l.contains("first fatal"))
+        .count();
+    assert_eq!(reports, 1, "the old fatal error is not repeated: {:?}", src_res.log_lines());
+    tx.disarm();
+    drop(tx);
+    src.stop();
+}
+
+#[test]
+fn close_returns_when_the_writer_thread_panics() {
+    let board = FakeBoard::b210();
+    let bus = fake_bus(Product::B210, "BADC10E");
+    let (mut src, mut tx) = open_tx(
+        board.clone(),
+        bus,
+        &[("rate", Value::Hz(1e6))],
+        &[("tx_frequency", Value::Hz(915e6))],
+    );
+    board.inject_send_panic();
+    tx.arm().unwrap();
+    let iq = vec![Complex32::new(0.25, 0.25); 8];
+    assert_eq!(tx.push(&iq, Duration::from_secs(1)).unwrap(), 8);
+    tx.flush().unwrap();
+    wait_for("the writer to reach the panicking send", || !board.tx_sends().is_empty());
+    let (done, returned) = std::sync::mpsc::channel();
+    let closer = std::thread::spawn(move || {
+        tx.close();
+        let _ = done.send(());
+    });
+    assert!(
+        returned.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "close() waits for the writer thread's running flag"
+    );
+    closer.join().unwrap();
+    src.stop();
 }
