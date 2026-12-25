@@ -6,8 +6,8 @@
 
 use crate::feed::{lock, Block, Demand, Feed};
 use crate::listen::{
-    ListenMode, Listening, Player, Tune, LISTEN_DECAY_MS, LISTEN_FLOOR_DB, LISTEN_HIGH_HZ, LISTEN_LOW_HZ,
-    LISTEN_MODE, LISTEN_NOTE_MS,
+    pitch_range_valid, ListenMode, Listening, Player, Tune, LISTEN_DECAY_MS, LISTEN_FLOOR_DB, LISTEN_HIGH_HZ,
+    LISTEN_LOW_HZ, LISTEN_MODE, LISTEN_NOTE_MS,
 };
 use crate::mix::{Gains, MixIn, Mixer};
 use crate::published::{Mirror, Publisher, Snapshot};
@@ -2170,6 +2170,29 @@ impl Owner for SessionControl {
         if self.state == SessionState::Stopped {
             return Err(SettingError::NotPermitted { id });
         }
+        // The pitch of the probe rises from `listen_low_hz` to `listen_high_hz`: refuse a change that leaves the low
+        // end at or above the high end.
+        match SessionSetting::from_id(id) {
+            Some(SessionSetting::ListenLow) => {
+                let low = LISTEN_LOW_HZ.read(id, value)?;
+                if !pitch_range_valid(low, self.values.get(&LISTEN_HIGH_HZ)) {
+                    return Err(SettingError::Conflict {
+                        id,
+                        with: SessionSetting::ListenHigh.id(),
+                    });
+                }
+            }
+            Some(SessionSetting::ListenHigh) => {
+                let high = LISTEN_HIGH_HZ.read(id, value)?;
+                if !pitch_range_valid(self.values.get(&LISTEN_LOW_HZ), high) {
+                    return Err(SettingError::Conflict {
+                        id,
+                        with: SessionSetting::ListenLow.id(),
+                    });
+                }
+            }
+            _ => {}
+        }
         let before = self.values.get(&TUNED);
         self.values.set(id, value)?;
         match SessionSetting::from_id(id) {
@@ -2205,7 +2228,11 @@ impl Owner for SessionControl {
             // The tone of the listening mode plays in place of the sound of the stack, and the mode asks for a
             // spectrum.
             Some(SessionSetting::Listen) => {
-                self.link.listen.set(self.values.get(&LISTEN_MODE));
+                let mode = self.values.get(&LISTEN_MODE);
+                self.link.listen.set(mode);
+                if mode != ListenMode::Off {
+                    self.link.streams.set_listen_silenced(true);
+                }
                 *lock(&self.link.demand.spec) = self.spectrum_spec();
                 self.link.feed.demand_changed();
             }
@@ -2345,6 +2372,8 @@ pub(crate) fn run(
             let wait = !run.acks.is_empty();
             run.publish(&link, true, wait);
         }
+        link.streams
+            .set_listen_silenced(link.listens() || run.player.active());
         if let Some(b) = block {
             run.feed(&b, live, link.dropped.load(Ordering::Relaxed), &mut out);
             link.streams.pass_done();
@@ -2369,13 +2398,6 @@ pub(crate) fn run(
             // No block: what the stage threads finished meanwhile still goes out.
             st.poll(&mut out);
         }
-        if !link.listens() {
-            for p in out.audio_runs() {
-                link.streams
-                    .write_audio_layout(p.samples, p.rate_hz, p.channels, p.layout);
-            }
-            run.mixer.step(&link.streams);
-        }
         let (tuned_hz, offset_hz) = (run.tuned_hz, run.offset_hz);
         run.player.step(
             Instant::now(),
@@ -2385,6 +2407,13 @@ pub(crate) fn run(
             offset_hz,
             &link.streams,
         );
+        if !link.listens() && !run.player.active() {
+            for p in out.audio_runs() {
+                link.streams
+                    .write_audio_layout(p.samples, p.rate_hz, p.channels, p.layout);
+            }
+            run.mixer.step(&link.streams);
+        }
         pending.append(&mut out.media);
         link.streams.offer_media(&mut pending);
         run.requests.append(&mut out.requests);
@@ -2435,6 +2464,8 @@ pub(crate) fn run(
         // No block follows: a frequency that waits is taken now.
         run.moves_seen = u64::MAX;
         run.apply(&mut inbox, live, &link.streams);
+        link.streams
+            .set_listen_silenced(link.listens() || run.player.active());
         // The work that waits between the stages is finished, and the stage threads end.
         {
             let run = &mut *run;
@@ -2445,11 +2476,32 @@ pub(crate) fn run(
             run.place
                 .publish_last(run.rx.as_mut(), link.dropped.load(Ordering::Relaxed));
         }
-        if !link.listens() {
+        // The fade of a listening mode that left finishes on the last sound of the session. While a mode plays or its
+        // fade lasts, the sound of the stack and of the mix stays out.
+        let (tuned_hz, offset_hz) = (run.tuned_hz, run.offset_hz);
+        loop {
+            let now = Instant::now();
+            run.player.step(
+                now,
+                &link.listen,
+                &link.demand.frame,
+                tuned_hz,
+                offset_hz,
+                &link.streams,
+            );
+            let silenced = link.listens() || run.player.active();
+            link.streams.set_listen_silenced(silenced);
+            if !silenced || link.listens() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if !link.listens() && !run.player.active() {
             for p in out.audio_runs() {
                 link.streams
                     .write_audio_layout(p.samples, p.rate_hz, p.channels, p.layout);
             }
+            run.mixer.step(&link.streams);
         }
         pending.append(&mut out.media);
         link.streams.offer_media(&mut pending);

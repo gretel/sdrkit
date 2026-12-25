@@ -49,7 +49,10 @@ pub use error::{EngineError, ImportError, RestoreItem};
 pub use host::{
     memory_facilities, system_clock, system_facilities, system_random, DirStorage, StdNet,
 };
-pub use listen::ListenMode;
+pub use listen::{
+    ListenMode, LISTEN_DECAY_MS, LISTEN_FLOOR_DB, LISTEN_HIGH_HZ, LISTEN_LOW_HZ, LISTEN_MODE,
+    LISTEN_NOTE_MS,
+};
 pub use devices::{
     DeviceArrivedEvent, DeviceLeftEvent, DeviceRow, DeviceState, DriverAvailability, DEVICES,
     DEVICE_ARRIVED, DEVICE_LEFT,

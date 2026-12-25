@@ -84,6 +84,9 @@ const EVENT_ATTACK_S: f64 = 0.002;
 const EVENT_COOLDOWN_S: f64 = 0.025;
 /// The most notes that sound at once: the oldest makes room for a new one.
 const EVENT_VOICES: usize = 8;
+/// The highest pitch of a note of the mode `events`: below the Nyquist frequency of the stream, so that a note at the
+/// top of the scale does not fold back as it renders.
+const EVENT_TOP_HZ: f64 = RATE_HZ * 0.45;
 
 /// The tuning of the listening modes: the settings [`LISTEN_LOW_HZ`], [`LISTEN_HIGH_HZ`], [`LISTEN_FLOOR_DB`],
 /// [`LISTEN_NOTE_MS`] and [`LISTEN_DECAY_MS`].
@@ -227,6 +230,12 @@ impl Default for Player {
 }
 
 impl Player {
+    /// True while the player still has gain left: a mode plays, or the fall after a mode left has sound to write. The
+    /// sound of the stack waits until this is false.
+    pub(crate) fn active(&self) -> bool {
+        self.gain > 0.0
+    }
+
     /// Plays a note for an event of `kind` at `now`, unless a note of the same kind started within
     /// [`EVENT_COOLDOWN_S`].
     pub(crate) fn event(&mut self, now: Instant, kind: &str) {
@@ -277,11 +286,21 @@ impl Player {
         }
         match mode {
             ListenMode::Probe => {
+                if !self.tone {
+                    // The tone takes over from the notes at silence, not at their level.
+                    self.gain = 0.0;
+                }
                 self.tone = true;
                 self.notes.clear();
                 self.played.clear();
             }
-            ListenMode::Events => self.tone = false,
+            ListenMode::Events => {
+                if self.tone {
+                    // The notes take over from the tone at silence, not at its level.
+                    self.gain = 0.0;
+                }
+                self.tone = false;
+            }
             ListenMode::Off => {}
         }
         let dt = self
@@ -346,12 +365,17 @@ impl Player {
 }
 
 /// The pitch of a note of the kind with hash `hash`: the hash picks a note of the scale over [`EVENT_OCTAVES`]
-/// octaves from `low_hz`.
+/// octaves from `low_hz`, capped at [`EVENT_TOP_HZ`] below the Nyquist frequency of the stream.
 fn event_hz(hash: u32, low_hz: f64) -> f64 {
     let degrees = EVENT_DEGREES.len() as u32;
     let i = hash % (degrees * EVENT_OCTAVES);
     let semitones = 12 * (i / degrees) + EVENT_DEGREES[(i % degrees) as usize];
-    low_hz * 2.0_f64.powf(f64::from(semitones) / 12.0)
+    (low_hz * 2.0_f64.powf(f64::from(semitones) / 12.0)).min(EVENT_TOP_HZ)
+}
+
+/// True when `low_hz` and `high_hz` make a pitch range of the mode `probe`: the low end below the high end.
+pub(crate) fn pitch_range_valid(low_hz: f64, high_hz: f64) -> bool {
+    low_hz < high_hz
 }
 
 /// FNV-1a of the key of an event kind.
@@ -701,5 +725,151 @@ mod tests {
         let peak = played.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(peak > AMPLITUDE, "two notes sound louder than one: {peak}");
         assert!(peak <= AMPLITUDE * std::f32::consts::SQRT_2 + 1e-6, "{peak}");
+    }
+
+    #[test]
+    fn pitch_endpoints_must_have_low_below_high() {
+        assert!(pitch_range_valid(200.0, 2000.0));
+        assert!(pitch_range_valid(40.0, 100.0));
+        assert!(!pitch_range_valid(200.0, 100.0));
+        assert!(!pitch_range_valid(200.0, 200.0));
+        assert!(!pitch_range_valid(4000.0, 2000.0));
+    }
+
+    #[test]
+    fn notes_at_the_top_of_the_low_range_stay_below_nyquist() {
+        // One kind for each of the 15 notes of the event scale.
+        let slots = EVENT_DEGREES.len() as u32 * EVENT_OCTAVES;
+        let mut by_slot: Vec<Option<String>> = vec![None; slots as usize];
+        for k in 0..1000u32 {
+            let kind = format!("kind.{k}");
+            let slot = hash_of(&kind) % slots;
+            if by_slot[slot as usize].is_none() {
+                by_slot[slot as usize] = Some(kind);
+            }
+        }
+        let kinds: Vec<String> = by_slot
+            .into_iter()
+            .map(|k| k.expect("a kind for every note of the scale"))
+            .collect();
+        // At `listen_low_hz` = 4000 the unclamped top of the scale is over the 24 kHz Nyquist.
+        let low = 4000.0;
+        let unclamped = low * 2.0_f64.powf(33.0 / 12.0);
+        assert!(unclamped > RATE_HZ / 2.0, "{unclamped}");
+        let streams = Streams::new(1 << 16, 1);
+        let listening = Listening::default();
+        listening.set_tuning(Tune {
+            low_hz: low,
+            high_hz: 12000.0,
+            ..Tune::default()
+        });
+        listening.set(ListenMode::Events);
+        let f = frame_of(1024, 250e3, 50e3, -20.0);
+        let t0 = Instant::now();
+        let mut top = 0.0f64;
+        for kind in &kinds {
+            let mut player = Player::default();
+            player.step(t0, &listening, &f, 0.0, 0.0, &streams);
+            player.event(t0, kind);
+            assert_eq!(player.notes.len(), 1);
+            let hz = player.notes[0].hz;
+            assert!(hz >= low && hz < RATE_HZ / 2.0, "{kind}: {hz} Hz");
+            top = top.max(hz);
+        }
+        assert!((top - EVENT_TOP_HZ).abs() < 1e-9, "{top}");
+    }
+
+    #[test]
+    fn nine_event_kinds_keep_eight_voices_and_drop_the_oldest() {
+        let streams = Streams::new(1 << 16, 1);
+        let mut ear = Ear::default();
+        let listening = Listening::default();
+        listening.set(ListenMode::Events);
+        let f = frame_of(1024, 250e3, 50e3, -20.0);
+        let t0 = Instant::now();
+        let mut player = Player::default();
+        player.step(t0, &listening, &f, 0.0, 0.0, &streams);
+        // Nine distinct kinds with nine distinct notes of the scale.
+        let slots = EVENT_DEGREES.len() as u32 * EVENT_OCTAVES;
+        let mut kinds = Vec::new();
+        let mut seen = 0u32;
+        for k in 0..1000u32 {
+            let kind = format!("kind.{k}");
+            let slot = hash_of(&kind) % slots;
+            if seen & (1 << slot) == 0 {
+                seen |= 1 << slot;
+                kinds.push(kind);
+                if kinds.len() == EVENT_VOICES + 1 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(kinds.len(), EVENT_VOICES + 1);
+        let first_hz = event_hz(hash_of(&kinds[0]), Tune::default().low_hz);
+        let second_hz = event_hz(hash_of(&kinds[1]), Tune::default().low_hz);
+        for kind in &kinds {
+            player.event(t0, kind);
+        }
+        assert_eq!(player.notes.len(), EVENT_VOICES);
+        assert!(
+            !player.notes.iter().any(|n| (n.hz - first_hz).abs() < 1e-9),
+            "the oldest note was dropped"
+        );
+        assert!(
+            (player.notes[0].hz - second_hz).abs() < 1e-9,
+            "the second note is the oldest now: {} for {second_hz}",
+            player.notes[0].hz
+        );
+        player.step(t0 + Duration::from_millis(50), &listening, &f, 0.0, 0.0, &streams);
+        let played = read(&mut ear, &streams);
+        assert_eq!(played.len(), 2 * 2400);
+        let peak = played.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        let bound = AMPLITUDE * 8.0f32.sqrt();
+        assert!(peak > 0.0 && peak <= bound + 1e-6, "{peak} for {bound}");
+    }
+
+    #[test]
+    fn switching_between_probe_and_events_fades_in_from_silence() {
+        let streams = Streams::new(1 << 16, 1);
+        let mut ear = Ear::default();
+        let listening = Listening::default();
+        let mut player = Player::default();
+        let f = frame_of(1024, 250e3, 50e3, -20.0);
+        let mut now = Instant::now();
+        let fade_samples = (FADE_S * RATE_HZ) as f32;
+        // Probe rises to full gain.
+        listening.set(ListenMode::Probe);
+        player.step(now, &listening, &f, 0.0, 0.0, &streams);
+        now += Duration::from_millis(20);
+        player.step(now, &listening, &f, 0.0, 0.0, &streams);
+        assert_eq!(player.gain, 1.0);
+        let _ = read(&mut ear, &streams);
+        // Probe -> Events: the gain starts at 0 and rises over the fade.
+        listening.set(ListenMode::Events);
+        now += Duration::from_millis(1);
+        player.step(now, &listening, &f, 0.0, 0.0, &streams);
+        assert!(
+            (player.gain - 48.0 / fade_samples).abs() < 1e-4,
+            "gain after 1 ms of probe -> events: {}",
+            player.gain
+        );
+        now += Duration::from_millis(20);
+        player.step(now, &listening, &f, 0.0, 0.0, &streams);
+        assert_eq!(player.gain, 1.0);
+        let _ = read(&mut ear, &streams);
+        // Events -> Probe: the same, starting at 0 before the tone rises.
+        player.event(now, "mc.packet");
+        listening.set(ListenMode::Probe);
+        now += Duration::from_millis(1);
+        player.step(now, &listening, &f, 0.0, 0.0, &streams);
+        assert!(
+            (player.gain - 48.0 / fade_samples).abs() < 1e-4,
+            "gain after 1 ms of events -> probe: {}",
+            player.gain
+        );
+        now += Duration::from_millis(20);
+        player.step(now, &listening, &f, 0.0, 0.0, &streams);
+        assert_eq!(player.gain, 1.0);
+        let _ = read(&mut ear, &streams);
     }
 }

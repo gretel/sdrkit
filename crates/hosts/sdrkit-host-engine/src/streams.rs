@@ -540,6 +540,8 @@ pub(crate) struct Streams {
     pending_lost: AtomicU64,
     /// Media packets and pictures that left the queues before the host read them.
     queued_lost: AtomicU64,
+    /// The audio that the stack writes for the host (`host.out`) is left out while a listening mode plays in its place.
+    listen_silenced: AtomicBool,
     /// The volume, pan, mute and solo of the session. The level acts on every audio sample written.
     pub(crate) gains: Arc<Gains>,
     /// The audio goes to the mix of the bank, its only reader.
@@ -596,6 +598,7 @@ impl Streams {
             present: AtomicBool::new(false),
             pending_lost: AtomicU64::new(0),
             queued_lost: AtomicU64::new(0),
+            listen_silenced: AtomicBool::new(false),
             gains: Arc::default(),
             mixed: AtomicBool::new(false),
             audio_in: Ring::new(AUDIO_IN_CAP),
@@ -849,6 +852,12 @@ impl Streams {
         }
         let level = self.gains.level();
         self.audio.push_map(samples, |x| x * level);
+    }
+
+    /// Leaves out the audio that the stack writes for the host (`host.out`) while `silenced`: a listening mode of the
+    /// session plays in its place. The audio of the player written with [`Streams::write_audio`] is not affected.
+    pub(crate) fn set_listen_silenced(&self, silenced: bool) {
+        self.listen_silenced.store(silenced, Ordering::Release);
     }
 
     /// Moves `pending` into the media and picture queues, unless the host reads them now: then they wait for the next call.
@@ -1144,7 +1153,11 @@ impl HostStreams for Streams {
                     rate_hz,
                     channels,
                 },
-            ) => self.write_audio(samples, rate_hz, channels),
+            ) => {
+                if !self.listen_silenced.load(Ordering::Acquire) {
+                    self.write_audio(samples, rate_hz, channels);
+                }
+            }
             (
                 HostPort::Transmit,
                 HostData::Iq {
