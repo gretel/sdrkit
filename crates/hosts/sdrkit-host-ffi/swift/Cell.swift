@@ -1,4 +1,4 @@
-// sdrkit: the typed interface of the stack family "cell", version 1.10. MIT licence.
+// sdrkit: the typed interface of the stack family "cell", version 1.11. MIT licence.
 // Written from the interface description of the family. Do not edit.
 
 import SDRKitC
@@ -6,7 +6,7 @@ import SDRKitC
 /// The version of the family that this file describes.
 public enum CellInterface {
     public static let major = 1
-    public static let minor = 10
+    public static let minor = 11
 }
 
 /// The result fields of `railway_cir`.
@@ -157,12 +157,15 @@ public struct CellFields {
     public var operators: Int64
     /// The notice.
     public var banner: String
+    /// Cells that show a sign of a cell-site simulator.
+    public var flagged: Int64
 
     init(_ c: sdrkit_cell_fields) {
         cellCount = c.cell_count
         identified = c.identified
         operators = c.operators
         banner = sdrkitText(c.banner)
+        flagged = c.flagged
     }
 
     /// The result fields of the snapshot of `handle`, or the code of the error.
@@ -327,6 +330,21 @@ public struct CellDetailRow {
         case normal = 0
         case extended = 1
     }
+    public struct Signs: SDRKitFlagSet {
+        public let rawValue: UInt64
+        public init(rawValue: UInt64) { self.rawValue = rawValue }
+        /// SIB1 schedules fewer than two system information messages.
+        public static let incompleteSib = Signs(rawValue: 1 << 0)
+        /// SIB6 or SIB7 advertises a UMTS or GSM carrier with a higher reselection priority than the LTE carriers.
+        public static let sib7Downgrade = Signs(rawValue: 1 << 1)
+        /// The network, area or cell identity of the cell changed after it was first read.
+        public static let identityChanged = Signs(rawValue: 1 << 2)
+        public static let entries: [SDRKitFlag<Signs>] = [
+            SDRKitFlag(flag: .incompleteSib, key: "incomplete_sib", label: "Incomplete SIB", help: "SIB1 schedules fewer than two system information messages."),
+            SDRKitFlag(flag: .sib7Downgrade, key: "sib7_downgrade", label: "SIB6/7 downgrade", help: "SIB6 or SIB7 advertises a UMTS or GSM carrier with a higher reselection priority than the LTE carriers."),
+            SDRKitFlag(flag: .identityChanged, key: "identity_changed", label: "Identity changed", help: "The network, area or cell identity of the cell changed after it was first read."),
+        ]
+    }
     /// The row key.
     public var key: String
     /// The row key of the cell.
@@ -389,6 +407,8 @@ public struct CellDetailRow {
     public var threshServingLowDb: Double?
     /// t-Reselection of SIB3.
     public var tReselection: Double?
+    /// The signs of a cell-site simulator in the broadcast of the cell.
+    public var signs: Signs
 
     init(_ c: sdrkit_cell_detail_row) {
         key = sdrkitText(c.key)
@@ -422,6 +442,7 @@ public struct CellDetailRow {
         sNonIntraSearchDb = c.has_s_non_intra_search_db ? c.s_non_intra_search_db : nil
         threshServingLowDb = c.has_thresh_serving_low_db ? c.thresh_serving_low_db : nil
         tReselection = c.has_t_reselection ? c.t_reselection : nil
+        signs = Signs(rawValue: c.signs)
     }
 }
 
@@ -1959,6 +1980,77 @@ public struct CellLteCellEvent {
         var c = sdrkit_cell_lte_cell_event()
         let code = sdrkit_cell_lte_cell_event_read(handle, n, &c)
         return code == SDRKIT_OK ? .success(CellLteCellEvent(c)) : .failure(SDRKitCode(code: code))
+    }
+}
+
+/// A sign of a cell-site simulator in the broadcast of an LTE cell. The urgency is notice when the cell shows a sign, else none.
+public struct CellLteSignEvent {
+    public struct Signs: SDRKitFlagSet {
+        public let rawValue: UInt64
+        public init(rawValue: UInt64) { self.rawValue = rawValue }
+        /// SIB1 schedules fewer than two system information messages.
+        public static let incompleteSib = Signs(rawValue: 1 << 0)
+        /// SIB6 or SIB7 advertises a UMTS or GSM carrier with a higher reselection priority than the LTE carriers.
+        public static let sib7Downgrade = Signs(rawValue: 1 << 1)
+        /// The network, area or cell identity of the cell changed after it was first read.
+        public static let identityChanged = Signs(rawValue: 1 << 2)
+        public static let entries: [SDRKitFlag<Signs>] = [
+            SDRKitFlag(flag: .incompleteSib, key: "incomplete_sib", label: "Incomplete SIB", help: "SIB1 schedules fewer than two system information messages."),
+            SDRKitFlag(flag: .sib7Downgrade, key: "sib7_downgrade", label: "SIB6/7 downgrade", help: "SIB6 or SIB7 advertises a UMTS or GSM carrier with a higher reselection priority than the LTE carriers."),
+            SDRKitFlag(flag: .identityChanged, key: "identity_changed", label: "Identity changed", help: "The network, area or cell identity of the cell changed after it was first read."),
+        ]
+    }
+    public enum Urgency: Int32 {
+        case none = 0
+        case notice = 1
+        case urgent = 2
+        case emergency = 3
+    }
+    public enum Family: Int32 {
+        case aircraft = 0
+        case vessel = 1
+        case aprs = 2
+        case pager = 3
+        case sonde = 4
+        case broadcast = 5
+        case voice = 6
+        case message = 7
+        case sensor = 8
+        case satellite = 9
+        case receiver = 10
+        case alert = 11
+        case other = 12
+    }
+    /// Seconds since the object started, in the time of the signal.
+    public var time: Double
+    /// The frequency of the signal in Hz.
+    public var freqHz: Double
+    /// The row key of the cell in the cells table.
+    public var source: String
+    /// The signs the cell shows.
+    public var signs: Signs
+    /// What the cell shows, for people.
+    public var text: String
+    /// How urgent an event is. A stack sets it when the decoded message is urgent. Services alert on it.
+    public var urgency: Urgency?
+    /// What an event is about (aircraft, vessel, pager). Outputs and the store filter on it.
+    public var family: Family?
+
+    init(_ c: sdrkit_cell_lte_sign_event) {
+        time = c.time
+        freqHz = c.freq_hz
+        source = sdrkitText(c.source)
+        signs = Signs(rawValue: c.signs)
+        text = sdrkitText(c.text)
+        urgency = Urgency(rawValue: c.urgency)
+        family = Family(rawValue: c.family)
+    }
+
+    /// Event `n` of the last take on `handle`, or the code of the error.
+    public static func read(_ handle: SDRKIT_HANDLE, _ n: UInt32) -> Result<CellLteSignEvent, SDRKitCode> {
+        var c = sdrkit_cell_lte_sign_event()
+        let code = sdrkit_cell_lte_sign_event_read(handle, n, &c)
+        return code == SDRKIT_OK ? .success(CellLteSignEvent(c)) : .failure(SDRKitCode(code: code))
     }
 }
 
@@ -3599,6 +3691,7 @@ public enum CellGeneratorSettings {
         case n5Mhz4Ports = 1
         case n14Mhz = 2
         case n20Mhz = 3
+        case cellSiteSimulator = 4
     }
     /// Test signal scene.
     public static func cellScene(_ handle: SDRKIT_HANDLE) -> Result<CellScene, SDRKitCode> {

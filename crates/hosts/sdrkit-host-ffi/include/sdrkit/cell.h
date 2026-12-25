@@ -1,5 +1,5 @@
 /*
- * sdrkit: the typed interface of the stack family "cell", version 1.10. MIT licence.
+ * sdrkit: the typed interface of the stack family "cell", version 1.11. MIT licence.
  *
  * Written from the interface description of the family. Do not edit.
  *
@@ -35,7 +35,7 @@
 
 // The version of the family that this header describes.
 #define SDRKIT_CELL_VERSION_MAJOR 1
-#define SDRKIT_CELL_VERSION_MINOR 10
+#define SDRKIT_CELL_VERSION_MINOR 11
 
 // The stack "railway_cir": its id, and the keys of its event types.
 #define SDRKIT_STACK_RAILWAY_CIR "railway_cir"
@@ -45,6 +45,7 @@
 // The stack "cell": its id, and the keys of its event types.
 #define SDRKIT_STACK_CELL "cell"
 #define SDRKIT_EVENT_CELL_LTE_CELL "cell.lte_cell"
+#define SDRKIT_EVENT_CELL_LTE_SIGN "cell.lte_sign"
 
 // The stack "nr": its id, and the keys of its event types.
 #define SDRKIT_STACK_NR "nr"
@@ -105,6 +106,8 @@ typedef enum sdrkit_cell_gen_scene {
   SDRKIT_CELL_GEN_SCENE_1_4_MHZ = 2,
   // 20 MHz
   SDRKIT_CELL_GEN_SCENE_20_MHZ = 3,
+  // Cell-site simulator
+  SDRKIT_CELL_GEN_SCENE_CELL_SITE_SIMULATOR = 4,
 } sdrkit_cell_gen_scene;
 
 // The options of the setting "band_search" of the stack "nr".
@@ -325,6 +328,8 @@ typedef struct sdrkit_cell_fields {
   int64_t operators;
   // The notice.
   sdrkit_string banner;
+  // Cells that show a sign of a cell-site simulator.
+  int64_t flagged;
 } sdrkit_cell_fields;
 
 // Where the band search of `cell` and `nr` is, and why nothing shows.
@@ -485,6 +490,15 @@ typedef enum sdrkit_cell_detail_row_phich_duration {
   SDRKIT_CELL_DETAIL_ROW_PHICH_DURATION_EXTENDED = 1,
 } sdrkit_cell_detail_row_phich_duration;
 
+// The flags of `signs` of `sdrkit_cell_detail_row`: a mask with one bit for each flag that is set.
+typedef uint64_t sdrkit_cell_detail_row_signs;
+// Incomplete SIB: SIB1 schedules fewer than two system information messages.
+#define SDRKIT_CELL_DETAIL_ROW_SIGNS_INCOMPLETE_SIB (UINT64_C(1) << 0)
+// SIB6/7 downgrade: SIB6 or SIB7 advertises a UMTS or GSM carrier with a higher reselection priority than the LTE carriers.
+#define SDRKIT_CELL_DETAIL_ROW_SIGNS_SIB7_DOWNGRADE (UINT64_C(1) << 1)
+// Identity changed: The network, area or cell identity of the cell changed after it was first read.
+#define SDRKIT_CELL_DETAIL_ROW_SIGNS_IDENTITY_CHANGED (UINT64_C(1) << 2)
+
 // A row of the details of `cell`. The row key is the cell key.
 typedef struct sdrkit_cell_detail_row {
   // The number of bytes of this struct that the library wrote.
@@ -601,6 +615,8 @@ typedef struct sdrkit_cell_detail_row {
   bool has_t_reselection;
   // t-Reselection of SIB3. A length of time in seconds.
   double t_reselection;
+  // The signs of a cell-site simulator in the broadcast of the cell. A mask of the `SDRKIT_CELL_DETAIL_ROW_SIGNS_*` bits.
+  sdrkit_cell_detail_row_signs signs;
 } sdrkit_cell_detail_row;
 
 // A network of a cell of `cell`. The row key is the cell key and the place of the network.
@@ -2064,6 +2080,77 @@ typedef struct sdrkit_cell_lte_cell_event {
   int32_t family;
 } sdrkit_cell_lte_cell_event;
 
+// The flags of `signs` of `sdrkit_cell_lte_sign_event`: a mask with one bit for each flag that is set.
+typedef uint64_t sdrkit_cell_lte_sign_event_signs;
+// Incomplete SIB: SIB1 schedules fewer than two system information messages.
+#define SDRKIT_CELL_LTE_SIGN_EVENT_SIGNS_INCOMPLETE_SIB (UINT64_C(1) << 0)
+// SIB6/7 downgrade: SIB6 or SIB7 advertises a UMTS or GSM carrier with a higher reselection priority than the LTE carriers.
+#define SDRKIT_CELL_LTE_SIGN_EVENT_SIGNS_SIB7_DOWNGRADE (UINT64_C(1) << 1)
+// Identity changed: The network, area or cell identity of the cell changed after it was first read.
+#define SDRKIT_CELL_LTE_SIGN_EVENT_SIGNS_IDENTITY_CHANGED (UINT64_C(1) << 2)
+
+// The options of `urgency` of `sdrkit_cell_lte_sign_event`.
+typedef enum sdrkit_cell_lte_sign_event_urgency {
+  // None
+  SDRKIT_CELL_LTE_SIGN_EVENT_URGENCY_NONE = 0,
+  // Notice
+  SDRKIT_CELL_LTE_SIGN_EVENT_URGENCY_NOTICE = 1,
+  // Urgent
+  SDRKIT_CELL_LTE_SIGN_EVENT_URGENCY_URGENT = 2,
+  // Emergency
+  SDRKIT_CELL_LTE_SIGN_EVENT_URGENCY_EMERGENCY = 3,
+} sdrkit_cell_lte_sign_event_urgency;
+
+// The options of `family` of `sdrkit_cell_lte_sign_event`.
+typedef enum sdrkit_cell_lte_sign_event_family {
+  // Aircraft
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_AIRCRAFT = 0,
+  // Vessel
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_VESSEL = 1,
+  // APRS
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_APRS = 2,
+  // Pager
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_PAGER = 3,
+  // Radiosonde
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_SONDE = 4,
+  // Broadcast
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_BROADCAST = 5,
+  // Voice
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_VOICE = 6,
+  // Message
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_MESSAGE = 7,
+  // Sensor
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_SENSOR = 8,
+  // Satellite
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_SATELLITE = 9,
+  // Receiver
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_RECEIVER = 10,
+  // Alert
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_ALERT = 11,
+  // Other
+  SDRKIT_CELL_LTE_SIGN_EVENT_FAMILY_OTHER = 12,
+} sdrkit_cell_lte_sign_event_family;
+
+// A sign of a cell-site simulator in the broadcast of an LTE cell. The urgency is notice when the cell shows a sign, else none.
+typedef struct sdrkit_cell_lte_sign_event {
+  // The number of bytes of this struct that the library wrote.
+  uint32_t size;
+  // Seconds since the object started, in the time of the signal.
+  double time;
+  // The frequency of the signal in Hz.
+  double freq_hz;
+  // The row key of the cell in the cells table.
+  sdrkit_string source;
+  // The signs the cell shows. A mask of the `SDRKIT_CELL_LTE_SIGN_EVENT_SIGNS_*` bits.
+  sdrkit_cell_lte_sign_event_signs signs;
+  // What the cell shows, for people.
+  sdrkit_string text;
+  // How urgent an event is. A stack sets it when the decoded message is urgent. Services alert on it. A value of `sdrkit_cell_lte_sign_event_urgency`.
+  int32_t urgency;
+  // What an event is about (aircraft, vessel, pager). Outputs and the store filter on it. A value of `sdrkit_cell_lte_sign_event_family`.
+  int32_t family;
+} sdrkit_cell_lte_sign_event;
+
 // The options of `family` of `sdrkit_cell_nr_cell_event`.
 typedef enum sdrkit_cell_nr_cell_event_family {
   // Aircraft
@@ -2787,6 +2874,12 @@ static inline int32_t sdrkit_cell_survey_rows(SDRKIT_HANDLE handle,
 // (LTE cell). Returns SDRKIT_E_WRONG_TYPE if the event is of another type.
 static inline int32_t sdrkit_cell_lte_cell_event_read(SDRKIT_HANDLE handle, uint32_t n, sdrkit_cell_lte_cell_event *event) {
   return sdrkit_typed_event(handle, n, "cell.lte_cell", "cell.FoundCellEvent", event, sizeof(sdrkit_cell_lte_cell_event));
+}
+
+// Fills `event` with event `n` of the last sdrkit_events_take() on `handle`, an event of the type "cell.lte_sign"
+// (LTE cell sign). Returns SDRKIT_E_WRONG_TYPE if the event is of another type.
+static inline int32_t sdrkit_cell_lte_sign_event_read(SDRKIT_HANDLE handle, uint32_t n, sdrkit_cell_lte_sign_event *event) {
+  return sdrkit_typed_event(handle, n, "cell.lte_sign", "cell.CellSignEvent", event, sizeof(sdrkit_cell_lte_sign_event));
 }
 
 // Runs the command "clear" (Clear) of the stack "cell" on the session of `handle`. Forgets everything decoded so far.

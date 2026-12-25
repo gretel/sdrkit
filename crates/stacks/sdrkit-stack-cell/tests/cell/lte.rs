@@ -154,6 +154,50 @@ fn scenes() {
     }
 }
 
+/// Scene 4 shows the signs of a cell-site simulator: a GSM carrier of SIB7 has a higher reselection priority than every
+/// LTE carrier. The cell is flagged, its details row carries the sign, and one `cell.lte_sign` event leaves the stack.
+#[test]
+fn a_gsm_priority_above_lte_reports_the_sign() {
+    use sdrkit_core::interface::ReadFields;
+    use sdrkit_core::publish::keys::Urgency;
+    use sdrkit_core::{Output, Receiver};
+    use sdrkit_stack_cell::lte::signs::CellSigns;
+    use sdrkit_stack_cell::typed::{CellDetailRow, CellFields, CellSignEvent, CELL_DETAILS, CELL_LTE_SIGN};
+    let c = scene(4, None);
+    assert!(c.simulator);
+    let centre = sdrkit_stack_cell::bands::earfcn_to_mhz(c.earfcn) * 1e6;
+    let rate = 15e3 * sdrkit_stack_cell::lte::phy::fft_size(c.n_rb) as f64;
+    let x = gen(rate, c.clone(), sfn60(), &snr(25.0), 0.8);
+    let mut rx = stack_graph(&CELL, &[]);
+    rx.configure(&InputInfo::new(rate, centre, centre).recording())
+        .expect("configure");
+    let mut out = Output::default();
+    let mut events = Vec::new();
+    for p in x.chunks(65536) {
+        rx.feed(p, &mut out);
+        events.append(&mut out.events);
+        out.clear();
+    }
+    rx.finish(&mut out);
+    events.append(&mut out.events);
+    let r = Owner::results(&rx);
+    let f = CellFields::read(r.fields()).expect("the fields of the results");
+    assert_eq!((f.cell_count, f.identified, f.flagged), (1, 1, 1));
+    let details: Vec<_> = CELL_DETAILS.rows::<CellDetailRow>(r).collect();
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].1.signs, CellSigns::SIB7_DOWNGRADE);
+    let signs: Vec<_> = events
+        .iter()
+        .filter_map(|e| CELL_LTE_SIGN.read::<CellSignEvent>(e))
+        .collect();
+    assert_eq!(signs.len(), 1, "{:?}", events.iter().map(|e| e.kind()).collect::<Vec<_>>());
+    let ev = &signs[0];
+    assert_eq!(ev.source, details[0].0);
+    assert_eq!(ev.signs, CellSigns::SIB7_DOWNGRADE);
+    assert_eq!(ev.text, "GSM at reselection priority 7 over LTE at priority 6");
+    assert_eq!(ev.urgency, Urgency::Notice);
+}
+
 #[test]
 fn noise_and_tone() {
     let mut n = sdrkit_algo_sim::rng::Rng::new(3);
@@ -462,6 +506,7 @@ fn band_search() {
 /// The typed rows of the carriers of other systems, the CDMA2000 neighbours and the survey, on the stack's own test signal.
 #[test]
 fn other_systems_and_the_survey_are_published() {
+    use sdrkit_core::interface::ReadFields;
     use sdrkit_stack_cell::lte::{NeighbourList, OtherSystem};
     use sdrkit_stack_cell::scan::Generation;
     use sdrkit_stack_cell::typed::*;
@@ -499,4 +544,10 @@ fn other_systems_and_the_survey_are_published() {
     assert_eq!((s.cell_identity, s.area_code), (Some(i64::from(c.enb * 256 + c.sector)), Some(i64::from(c.tac))));
     let cells: Vec<_> = CELL_CELLS.rows::<CellRow>(r).map(|x| x.1).collect();
     assert_eq!((cells[0].generation, cells[0].name), (Generation::Fourth, s.name));
+    // The clean cell of the generator shows no sign of a cell-site simulator.
+    let details: Vec<_> = CELL_DETAILS.rows::<CellDetailRow>(r).map(|x| x.1).collect();
+    assert_eq!(details.len(), 1);
+    assert!(details[0].signs.is_empty(), "{:?}", details[0].signs);
+    let f = CellFields::read(r.fields()).unwrap();
+    assert_eq!(f.flagged, 0);
 }

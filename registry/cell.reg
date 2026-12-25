@@ -1,5 +1,5 @@
 # The interface of the stack family cell. The registry test of the family writes this file.
-family cell version=1.10
+family cell version=1.11
 shape.RailwayCirFields since=1.0
 shape.RailwayCirFields.text type=text unit= optional=no since=1.0
 shape.RailwayCirFields.messages type=i64 unit= optional=no since=1.0
@@ -71,6 +71,7 @@ shape.CellFields.cell_count type=i64 unit= optional=no reading=1 since=1.0
 shape.CellFields.identified type=i64 unit= optional=no since=1.0
 shape.CellFields.operators type=i64 unit= optional=no since=1.0
 shape.CellFields.banner type=text unit= optional=no since=1.0
+shape.CellFields.flagged type=i64 unit= optional=no since=1.11
 shape.BandSearchFields since=1.7
 shape.BandSearchFields.search_band type=text unit= optional=yes since=1.7
 shape.BandSearchFields.search_step type=i64 unit= optional=yes since=1.7
@@ -137,6 +138,7 @@ shape.CellDetailRow.s_intra_search_db type=f64 unit=dB optional=yes since=1.0
 shape.CellDetailRow.s_non_intra_search_db type=f64 unit=dB optional=yes since=1.0
 shape.CellDetailRow.thresh_serving_low_db type=f64 unit=dB optional=yes since=1.0
 shape.CellDetailRow.t_reselection type=duration unit=s optional=yes since=1.0
+shape.CellDetailRow.signs type=flags(incomplete_sib,sib7_downgrade,identity_changed) unit= optional=no since=1.11
 shape.CellPlmnRow since=1.0
 shape.CellPlmnRow.cell type=text unit= optional=no refers_to=cells since=1.0
 shape.CellPlmnRow.plmn type=text unit= optional=no since=1.0
@@ -206,6 +208,12 @@ shape.FoundCellEvent since=1.0
 shape.FoundCellEvent.source type=text unit= optional=no since=1.0
 shape.FoundCellEvent.text type=text unit= optional=no since=1.0
 shape.FoundCellEvent.family type=choice(aircraft,vessel,aprs,pager,sonde,broadcast,voice,message,sensor,satellite,receiver,alert,other) unit= optional=no since=1.0
+shape.CellSignEvent since=1.11
+shape.CellSignEvent.source type=text unit= optional=no since=1.11
+shape.CellSignEvent.signs type=flags(incomplete_sib,sib7_downgrade,identity_changed) unit= optional=no since=1.11
+shape.CellSignEvent.text type=text unit= optional=no since=1.11
+shape.CellSignEvent.urgency type=choice(none,notice,urgent,emergency) unit= optional=no since=1.11
+shape.CellSignEvent.family type=choice(aircraft,vessel,aprs,pager,sonde,broadcast,voice,message,sensor,satellite,receiver,alert,other) unit= optional=no since=1.11
 shape.NrFields since=1.0
 shape.NrFields.cell_count type=i64 unit= optional=no reading=1 since=1.0
 shape.NrFields.with_mib type=i64 unit= optional=no since=1.0
@@ -550,6 +558,7 @@ cell.table.carriers row=CellCarrierRow cap=24 sort=level_db:descending since=1.0
 cell.table.other_carriers row=CellOtherCarrierRow cap=1600 since=1.5
 cell.table.survey row=SurveyRow cap=400 label=name since=1.5
 cell.event.cell.lte_cell fields=FoundCellEvent since=1.0
+cell.event.cell.lte_sign fields=CellSignEvent since=1.11
 cell.setting.capture_s type=f64 unit=s since=1.0
 cell.setting.system_information type=bool unit= since=1.0
 cell.setting.max_cells type=i64 unit= since=1.0
@@ -570,7 +579,7 @@ cell.setting.search_first type=text unit=MHz since=1.8
 cell.setting.search_ranges type=text unit=MHz since=1.9
 cell.setting.search_dwell_s type=f64 unit=s since=1.7
 cell.setting.search_look_s type=f64 unit=s since=1.9
-cell.setting.gen_scene type=choice(0,1,2,3) unit= since=1.0
+cell.setting.gen_scene type=choice(0,1,2,3,4) unit= since=1.0
 cell.setting.gen_sfn0 type=i64 unit= since=1.0
 cell.setting.gen_load type=bool unit= since=1.0
 cell.command.clear args= reply= since=1.0

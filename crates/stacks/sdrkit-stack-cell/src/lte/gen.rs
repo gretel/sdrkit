@@ -42,9 +42,12 @@ pub struct LteCell {
     pub gain_db: f64,
     /// Multipath per port: up to two (delay at 30.72 Msps, gain dB) taps besides the direct path.
     pub multipath: Vec<(usize, f64)>,
+    /// Whether the broadcast shows the signs of a cell-site simulator: SIB7 gives a GSM carrier a reselection priority
+    /// above every LTE carrier of the test signal.
+    pub simulator: bool,
 }
 
-/// Scene 0 to 3 (with an optional PCI override).
+/// Scene 4: a 10 MHz two-port cell with the signs of a cell-site simulator (with an optional PCI override).
 pub fn scene(n: u32, pci: Option<u16>) -> LteCell {
     let (n_rb, ports, p, enb, sector, band, earfcn) = match n {
         1 => (25, 4, 301, 7001, 1, 3, 1300),
@@ -63,6 +66,7 @@ pub fn scene(n: u32, pci: Option<u16>) -> LteCell {
         tac: 0x1A2B + n as u16,
         gain_db: 0.0,
         multipath: Vec::new(),
+        simulator: n == 4,
     }
 }
 
@@ -254,6 +258,20 @@ pub fn irat_sibs() -> Vec<SibEntry> {
     vec![SibEntry::Sib6(s6), SibEntry::Sib7(s7), SibEntry::Sib8(Box::new(s8)), SibEntry::Sib24(s24)]
 }
 
+/// The SIB6, SIB7, SIB8 and SIB24 of `c`: as [`irat_sibs`], except that the cell of a cell-site simulator gives the first
+/// group of SIB7 the priority 7, above the LTE priority 6 of its SIB5.
+pub fn irat_sibs_for(c: &LteCell) -> Vec<SibEntry> {
+    let mut entries = irat_sibs();
+    if c.simulator {
+        if let Some(SibEntry::Sib7(s7)) = entries.iter_mut().find(|e| matches!(e, SibEntry::Sib7(_))) {
+            if let Some(g) = s7.groups.first_mut() {
+                g.priority = Some(7);
+            }
+        }
+    }
+    entries
+}
+
 /// The generator's options.
 #[derive(Clone, Debug)]
 pub struct LteGenOptions {
@@ -289,6 +307,9 @@ sdrkit_core::choice_enum! {
         Narrow = ("2", "1.4 MHz"),
         /// A 20 MHz cell.
         Twenty = ("3", "20 MHz"),
+        /// A 10 MHz cell with the signs of a cell-site simulator: SIB7 gives a GSM carrier a higher priority than every
+        /// LTE carrier.
+        Simulator = ("4", "Cell-site simulator"),
     }
 }
 
@@ -455,7 +476,7 @@ impl LteGenerator {
             si2: enc(Bcch::Si(vec![SibEntry::Sib2(Box::new(sib2_of(&cell)))])),
             si3: enc(Bcch::Si(vec![SibEntry::Sib3(s3)])),
             si45: enc(Bcch::Si(vec![SibEntry::Sib4(s4), SibEntry::Sib5(s5)])),
-            si_irat: enc(Bcch::Si(irat_sibs())),
+            si_irat: enc(Bcch::Si(irat_sibs_for(&cell))),
             skip: opt.skip,
             cell,
             opt,

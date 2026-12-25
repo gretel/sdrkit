@@ -50,7 +50,7 @@ Settings of the test signal generator. They change the signal of the `synth:` so
 
 | Key | Label | Kind | Default | Range or options | Help |
 |---|---|---|---|---|---|
-| `gen_scene` | Test signal scene | choice | `0` | `0` (10 MHz, 2 ports), `1` (5 MHz, 4 ports), `2` (1.4 MHz), `3` (20 MHz) |  |
+| `gen_scene` | Test signal scene | choice | `0` | `0` (10 MHz, 2 ports), `1` (5 MHz, 4 ports), `2` (1.4 MHz), `3` (20 MHz), `4` (Cell-site simulator) |  |
 | `gen_sfn0` | Test signal first SFN | whole number | 0 | 0 to 1023 |  |
 | `gen_load` | Test signal load | yes or no | true |  |  |
 
@@ -68,6 +68,7 @@ Settings of the test signal generator. They change the signal of the `synth:` so
 | `identified` | Identified | whole number |
 | `operators` | Operators | whole number |
 | `banner` | Notice | text |
+| `flagged` | Flagged | whole number |
 | `dropped` | Dropped | whole number |
 | `search_band` | Band searched | text |
 | `search_step` | Search step | whole number |
@@ -81,7 +82,7 @@ Settings of the test signal generator. They change the signal of the `synth:` so
 | Key | Label | Columns |
 |---|---|---|
 | `cells` | Cells | `plmn` (text), `operator` (text), `country` (text), `plmn_count` (whole number), `band` (whole number), `band_confirmed` (yes or no), `earfcn` (whole number), `frequency` (frequency), `pci` (whole number), `duplex` (choice), `enb` (whole number), `sector` (whole number), `cell_id` (whole number), `tac` (whole number), `width` (frequency), `ports` (whole number), `rsrp_dbfs` (number (dBFS)), `rsrq_db` (number (dB)), `sinr_db` (number (dB)), `carrier_offset` (frequency), `barred` (yes or no), `etws` (yes or no), `cmas` (yes or no), `last_heard` (time), `generation` (choice), `name` (text) |
-| `details` | Details | `cell` (text), `cyclic_prefix` (choice), `phich_duration` (choice), `phich_ng` (whole number), `sfn` (whole number), `clock_ppm` (number (ppm)), `si_messages` (whole number), `si_failed` (whole number), `q_rx_lev_min_dbm` (number (dBm)), `p_max_dbm` (number (dBm)), `si_window` (duration (s)), `value_tag` (whole number), `ref_signal_power_dbm` (number (dBm)), `p_b` (whole number), `ul_earfcn` (whole number), `ul_rbs` (whole number), `ra_preambles` (whole number), `mod_period_coeff` (whole number), `paging_cycle` (whole number (frames)), `t300` (duration (s)), `t310` (duration (s)), `n310` (whole number), `time_alignment` (duration (s)), `ac_barring` (yes or no), `q_hyst_db` (number (dB)), `priority` (whole number), `s_intra_search_db` (number (dB)), `s_non_intra_search_db` (number (dB)), `thresh_serving_low_db` (number (dB)), `t_reselection` (duration (s)) |
+| `details` | Details | `cell` (text), `cyclic_prefix` (choice), `phich_duration` (choice), `phich_ng` (whole number), `sfn` (whole number), `clock_ppm` (number (ppm)), `si_messages` (whole number), `si_failed` (whole number), `q_rx_lev_min_dbm` (number (dBm)), `p_max_dbm` (number (dBm)), `si_window` (duration (s)), `value_tag` (whole number), `ref_signal_power_dbm` (number (dBm)), `p_b` (whole number), `ul_earfcn` (whole number), `ul_rbs` (whole number), `ra_preambles` (whole number), `mod_period_coeff` (whole number), `paging_cycle` (whole number (frames)), `t300` (duration (s)), `t310` (duration (s)), `n310` (whole number), `time_alignment` (duration (s)), `ac_barring` (yes or no), `q_hyst_db` (number (dB)), `priority` (whole number), `s_intra_search_db` (number (dB)), `s_non_intra_search_db` (number (dB)), `thresh_serving_low_db` (number (dB)), `t_reselection` (duration (s)), `signs` (flag set) |
 | `cell_plmns` | Networks | `cell` (text), `plmn` (text), `operator` (text) |
 | `cell_bands` | Other bands | `cell` (text), `band` (whole number), `mfbi` (yes or no) |
 | `cell_sibs` | System information blocks | `cell` (text), `sib` (whole number), `period` (whole number (frames)), `seen` (yes or no) |
@@ -98,6 +99,17 @@ Settings of the test signal generator. They change the signal of the `synth:` so
 | Kind | Label | Fields |
 |---|---|---|
 | `cell.lte_cell` | LTE cell | `source` (text), `text` (text), `family` (choice) |
+| `cell.lte_sign` | LTE cell sign | `source` (text), `signs` (flag set), `text` (text), `urgency` (choice), `family` (choice) |
+
+## Flag sets
+
+The flags of the column `signs` of the table `details` and the field `signs` of the event `cell.lte_sign`. The value is a mask with one bit for each flag that is set.
+
+| Bit | Key | Label | Meaning |
+|---|---|---|---|
+| 0 | `incomplete_sib` | Incomplete SIB | SIB1 schedules fewer than two system information messages. |
+| 1 | `sib7_downgrade` | SIB6/7 downgrade | SIB6 or SIB7 advertises a UMTS or GSM carrier with a higher reselection priority than the LTE carriers. |
+| 2 | `identity_changed` | Identity changed | The network, area or cell identity of the cell changed after it was first read. |
 
 ## Commands
 
@@ -110,7 +122,7 @@ Settings of the test signal generator. They change the signal of the `synth:` so
 
 ## Typed interface
 
-The stack is in the family `cell`, version 1.10. The C header `sdrkit/cell.h`, the registry record `registry/cell.reg` and the tables below are written from one description. A struct holds every value of a row, a result set or an event. A command and a setting have a function each.
+The stack is in the family `cell`, version 1.11. The C header `sdrkit/cell.h`, the registry record `registry/cell.reg` and the tables below are written from one description. A struct holds every value of a row, a result set or an event. A command and a setting have a function each.
 
 Content kind: Networks and cells (`networks`). Media: none.
 
@@ -139,6 +151,7 @@ Struct `CellFields`. The result fields of `cell`.
 | `identified` | whole number | always | 1.0 | Cells with SIB1. |
 | `operators` | whole number | always | 1.0 | Operators of the cells. |
 | `banner` | text | always | 1.0 | The notice. |
+| `flagged` | whole number | always | 1.11 | Cells that show a sign of a cell-site simulator. |
 
 ### Result fields
 
@@ -239,6 +252,7 @@ Struct `CellDetailRow`. A row of the details of `cell`. The row key is the cell 
 | `s_non_intra_search_db` | number (dB) | optional | 1.0 | s-NonIntraSearch of SIB3. |
 | `thresh_serving_low_db` | number (dB) | optional | 1.0 | threshServingLow of SIB3. |
 | `t_reselection` | duration (s) | optional | 1.0 | t-Reselection of SIB3. |
+| `signs` | flag set | always | 1.11 | The signs of a cell-site simulator in the broadcast of the cell. |
 
 ### Table `cell_plmns`
 
@@ -379,6 +393,18 @@ Struct `FoundCellEvent`. A cell found or identified by a search stack.
 | `text` | text | always | 1.0 | What was found. |
 | `family` | choice | always | 1.0 | The family of the source. |
 
+### Event `cell.lte_sign`
+
+Struct `CellSignEvent`. A sign of a cell-site simulator in the broadcast of an LTE cell. The urgency is notice when the cell shows a sign, else none.
+
+| Key | Kind | Value | Since | Description |
+|---|---|---|---|---|
+| `source` | text | always | 1.11 | The row key of the cell in the cells table. |
+| `signs` | flag set | always | 1.11 | The signs the cell shows. |
+| `text` | text | always | 1.11 | What the cell shows, for people. |
+| `urgency` | choice | always | 1.11 | How urgent an event is. A stack sets it when the decoded message is urgent. Services alert on it. |
+| `family` | choice | always | 1.11 | What an event is about (aircraft, vessel, pager). Outputs and the store filter on it. |
+
 ### Commands
 
 | Key | C function | Arguments struct | Reply struct |
@@ -432,3 +458,24 @@ sdrkit run cell --source <driver>:<address> --freq 0
 ## Settings: notes
 
 Advanced settings. The owner works without any of them set.
+
+## Signs of a cell-site simulator
+
+The column `signs` of the `details` table names the signs of a cell-site simulator that the broadcast of the cell shows,
+and the result field `flagged` counts the listed cells that show any. Each sign is a bit with a stable name:
+
+- `incomplete_sib`: SIB1 schedules fewer than two system information messages, as Rayhunter's incomplete SIB check
+  looks for. A real cell schedules at least two beyond SIB1 (SIB3, SIB4, SIB5 are the most common).
+- `sib7_downgrade`: a UMTS carrier of SIB6 or a GSM carrier of SIB7 has a higher cell reselection priority than every
+  LTE carrier of the cell (the serving carrier of SIB3 and the inter-frequency carriers of SIB5). A legacy priority
+  above 0 with no LTE priority read yet is a sign too; 0 alone is not, since a network that lists only GSM carriers
+  leaves them at 0. The carriers of CDMA2000 (SIB8) and NR (SIB24) do not count. This is Rayhunter's SIB6/7 downgrade
+  check.
+- `identity_changed`: the primary network, the tracking area or the cell identity that SIB1 reads differs from the first
+  SIB1 that the cell read in this run. The first identity is the baseline, also for a state restored from a save.
+
+Each change of the signs of a cell is an event `cell.lte_sign` with the same flags, the text for people and urgency
+`notice` when the cell shows a sign, else `none`. The signs are advice: nothing is dropped. The signs are not saved: a
+restored cell starts without them and reports them again when it is next heard. The connection-layer checks of
+Rayhunter (an identity request, a null cipher, a connection release that redirects to 2G) need the messages to a phone,
+which this stack never decodes.

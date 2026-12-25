@@ -1,10 +1,12 @@
 //! The interface of the cell family: the shapes of the result sets, the rows and the events, the tables, the event types
 //! and what each stack declares.
 
+use crate::lte::signs::CellSigns;
 use sdrkit_core::interface::{
     Arguments, CommandKind, EventKind, Family, Fields, Hertz, Seconds, StackShape, Table, Time,
 };
-use sdrkit_core::publish::{field, keys};
+use sdrkit_core::publish::keys::{self, Urgency};
+use sdrkit_core::publish::field;
 use sdrkit_core::settings::Argument;
 use sdrkit_core::SettingSet;
 use sdrkit_graph::{DecoderFields, LookFields};
@@ -1011,6 +1013,9 @@ pub struct CellFields<'a> {
     /// The notice.
     #[field(label = "Notice")]
     pub banner: &'a str,
+    /// Cells that show a sign of a cell-site simulator.
+    #[field(label = "Flagged")]
+    pub flagged: i64,
 }
 
 /// A row of the cells of `cell`. The row key is the cell key.
@@ -1189,6 +1194,9 @@ pub struct CellDetailRow<'a> {
     /// t-Reselection of SIB3.
     #[field(label = "t-Reselection", unit = "s")]
     pub t_reselection: Option<Seconds>,
+    /// The signs of a cell-site simulator in the broadcast of the cell.
+    #[field(label = "Signs")]
+    pub signs: CellSigns,
 }
 
 /// A network of a cell of `cell`. The row key is the cell key and the place of the network.
@@ -1413,6 +1421,29 @@ pub static CELL_CARRIERS: Table<CellCarrierRow> =
 /// An LTE cell found or identified.
 pub static CELL_LTE_CELL: EventKind<FoundCellEvent<'static>> =
     EventKind::new("cell.lte_cell", "LTE cell");
+/// A sign of a cell-site simulator in the broadcast of an LTE cell. The urgency is notice when the cell shows a sign, else
+/// none.
+#[derive(Clone, Debug, PartialEq, Fields)]
+pub struct CellSignEvent<'a> {
+    /// The row key of the cell in the cells table.
+    #[field(shared = keys::SOURCE)]
+    pub source: &'a str,
+    /// The signs the cell shows.
+    #[field(label = "Signs")]
+    pub signs: CellSigns,
+    /// What the cell shows, for people.
+    #[field(shared = keys::TEXT)]
+    pub text: &'a str,
+    /// How urgent an event is. A stack sets it when the decoded message is urgent. Services alert on it.
+    #[field(shared = keys::URGENCY)]
+    pub urgency: Urgency,
+    /// What an event is about (aircraft, vessel, pager). Outputs and the store filter on it.
+    #[field(shared = keys::FAMILY)]
+    pub family: keys::Family,
+}
+/// A sign of a cell-site simulator in the broadcast of an LTE cell.
+pub static CELL_LTE_SIGN: EventKind<CellSignEvent<'static>> =
+    EventKind::new("cell.lte_sign", "LTE cell sign");
 
 // ---- cv2x ----
 
@@ -1919,7 +1950,7 @@ pub static NR_SURVEY: Table<SurveyRow<'static>> = Table::new("survey", "Survey",
 pub fn family() -> &'static Family {
     static FAMILY: OnceLock<Family> = OnceLock::new();
     FAMILY.get_or_init(|| {
-        Family::new("cell", 1, 10)
+        Family::new("cell", 1, 11)
             .added(
                 1,
                 1,
@@ -2126,6 +2157,22 @@ pub fn family() -> &'static Family {
                     "nr.fields.LookFields",
                 ],
             )
+            // Version 1.11: the signs of a cell-site simulator in the broadcast of an LTE cell.
+            .added(
+                1,
+                11,
+                &[
+                    "shape.CellFields.flagged",
+                    "shape.CellDetailRow.signs",
+                    "shape.CellSignEvent",
+                    "shape.CellSignEvent.source",
+                    "shape.CellSignEvent.signs",
+                    "shape.CellSignEvent.text",
+                    "shape.CellSignEvent.urgency",
+                    "shape.CellSignEvent.family",
+                    "cell.event.cell.lte_sign",
+                ],
+            )
             .shared_source(
                 "decoder",
                 &["cell", "nr", "nbiot", "gsmr", "umts", "cdma2000", "tdscdma"],
@@ -2174,7 +2221,7 @@ pub fn family() -> &'static Family {
                     "operators",
                     "CellFields",
                 ],
-            ))
+            ).event(&CELL_LTE_SIGN))
             .stack(band_search_end(
                 search_stack::<NrFields>(crate::nr::ID)
                     .table(&NR_CELLS)

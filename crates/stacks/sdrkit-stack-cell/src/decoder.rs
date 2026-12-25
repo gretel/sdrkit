@@ -2,10 +2,13 @@
 //! cell it holds, and the cells are merged into the stack's tables. A live radio searches on a helper thread. A recording
 //! searches in line, so no capture is skipped and the results do not depend on the machine.
 
-use crate::typed::{BandSearchFields, FoundCellEvent, SearchFields, SEARCH_REMOVE, SEARCH_START, SEARCH_STAY};
+use crate::lte::signs::CellSigns;
+use crate::typed::{
+    BandSearchFields, CellSignEvent, FoundCellEvent, SearchFields, SEARCH_REMOVE, SEARCH_START, SEARCH_STAY,
+};
 use sdrkit_core::command::{Command, CommandError, CommandId, CommandSet};
 use sdrkit_core::interface::{EventKind, Fields, Hertz, Table};
-use sdrkit_core::publish::keys::Family;
+use sdrkit_core::publish::keys::{Family, Urgency};
 use sdrkit_core::publish::{field, Published, TableDef};
 use sdrkit_core::{
     Clock, Complex32, ConfigError, EventDef, HostRequest, LockState, Record, SettingError, SettingId, SettingSet,
@@ -401,11 +404,55 @@ impl<M: SearchStack> Item for CellEvent<M> {
     }
 }
 
+/// A sign of a cell-site simulator in the broadcast of a cell, as it leaves the graph: an event of the stack's sign kind.
+pub struct SignEvent<M> {
+    /// The row key of the cell in the `cells` table.
+    pub source: String,
+    /// The signs the cell shows.
+    pub signs: CellSigns,
+    /// What the cell shows, for people.
+    pub text: String,
+    stack: PhantomData<fn() -> M>,
+}
+
+impl<M> Clone for SignEvent<M> {
+    fn clone(&self) -> Self {
+        SignEvent {
+            source: self.source.clone(),
+            signs: self.signs,
+            text: self.text.clone(),
+            stack: PhantomData,
+        }
+    }
+}
+
+impl<M: SearchStack> Item for SignEvent<M> {
+    const KIND: &'static str = M::SIGN_KIND;
+    fn event_def() -> Option<&'static EventDef> {
+        M::SIGN.map(|e| e.def())
+    }
+    fn write_fields(&self, fields: &mut Record) {
+        CellSignEvent {
+            source: &self.source,
+            signs: self.signs,
+            text: &self.text,
+            urgency: if self.signs.is_empty() {
+                Urgency::None
+            } else {
+                Urgency::Notice
+            },
+            family: Family::Other,
+        }
+        .write(fields);
+    }
+}
+
 /// What a merge writes besides the tables: log lines, events and the decode counters.
 pub struct Log<'a, M> {
     ring: &'a mut LogRing<LogLine>,
     pending: &'a mut Vec<String>,
     events: &'a mut Vec<CellEvent<M>>,
+    signs: &'a mut Vec<SignEvent<M>>,
     clock: WallClock,
     prefix: &'static str,
     /// Messages decoded.
@@ -427,6 +474,17 @@ impl<M> Log<'_, M> {
     pub fn event(&mut self, t: f64, source: String, text: String) {
         self.events.push(CellEvent {
             source,
+            text: text.clone(),
+            stack: PhantomData,
+        });
+        self.line(t, text);
+    }
+    /// Adds a line at signal time `t` and, on a stack with a sign kind, an event of the cell whose row key is `source` with
+    /// the same text.
+    pub fn sign(&mut self, t: f64, source: String, signs: CellSigns, text: String) {
+        self.signs.push(SignEvent {
+            source,
+            signs,
             text: text.clone(),
             stack: PhantomData,
         });
@@ -474,6 +532,10 @@ pub trait SearchStack: Send + 'static {
     const CELLS: &'static TableDef;
     /// The event of a cell found or identified.
     const EVENT: &'static EventKind<FoundCellEvent<'static>>;
+    /// The kind of a sign of a cell (`"cell.lte_sign"`). Unused by a stack without signs.
+    const SIGN_KIND: &'static str = "";
+    /// The event of a sign of a cell. `None` (the default) for a stack without signs.
+    const SIGN: Option<&'static EventKind<CellSignEvent<'static>>> = None;
     /// Empty tables.
     fn tables(&self) -> Self::Tables;
     /// Applies setting `s` (id `id`). The value has the declared kind and range already.
@@ -728,6 +790,7 @@ pub struct SearchDecoder<M: SearchStack> {
     held: Held<M::Tables>,
     pending_log: Vec<String>,
     events: Vec<CellEvent<M>>,
+    signs: Vec<SignEvent<M>>,
     clock: WallClock,
     len: usize,
     cap: Capture,
@@ -805,6 +868,7 @@ impl<M: SearchStack> SearchDecoder<M> {
             held,
             pending_log: Vec::new(),
             events: Vec::new(),
+            signs: Vec::new(),
             clock: WallClock::default(),
             len: 0,
             cap: Capture::default(),
@@ -871,6 +935,7 @@ impl<M: SearchStack> SearchDecoder<M> {
             ring: &mut self.held.log,
             pending: &mut self.pending_log,
             events: &mut self.events,
+            signs: &mut self.signs,
             clock: self.clock,
             prefix: M::PREFIX,
             decoded: &mut self.held.decoded,
@@ -1547,10 +1612,14 @@ impl<M: SearchStack> Decoder for SearchDecoder<M> {
         M::NAME
     }
     fn outputs(&self) -> Vec<Port> {
-        vec![
+        let mut out = vec![
             Port::typed::<CellEvent<M>>("cells"),
             Port::typed::<HostRequest>("requests").rate_from(sdrkit_graph::RateFrom::Fixed(0.0)),
-        ]
+        ];
+        if M::SIGN.is_some() {
+            out.push(Port::typed::<SignEvent<M>>("signs"));
+        }
+        out
     }
     fn settings(&self) -> Arc<sdrkit_core::Schema> {
         M::Setting::schema()
@@ -1591,10 +1660,14 @@ impl<M: SearchStack> Decoder for SearchDecoder<M> {
         if ran {
             self.start_search(input.rate, Tuned::Bands);
         }
-        Ok(vec![
+        let mut formats = vec![
             Format::new(Kind::typed::<CellEvent<M>>(), 0.0),
             Format::new(Kind::typed::<HostRequest>(), 0.0),
-        ])
+        ];
+        if M::SIGN.is_some() {
+            formats.push(Format::new(Kind::typed::<SignEvent<M>>(), 0.0));
+        }
+        Ok(formats)
     }
     fn retune(&mut self, input: &Format) {
         // Samples of the old frequency never join a capture of the new one.
@@ -1655,6 +1728,10 @@ impl<M: SearchStack> Decoder for SearchDecoder<M> {
                 let t = self.cap.end_time;
                 out.items::<CellEvent<M>>(0)
                     .extend(self.events.drain(..).map(|value| Timed { time: t, value }));
+                if M::SIGN.is_some() {
+                    out.items::<SignEvent<M>>(2)
+                        .extend(self.signs.drain(..).map(|value| Timed { time: t, value }));
+                }
             }
         }
     }
@@ -1791,6 +1868,7 @@ impl<M: SearchStack> Decoder for SearchDecoder<M> {
         self.held.clear();
         self.pending_log.clear();
         self.events.clear();
+        self.signs.clear();
         self.captures = 0;
         self.changed = true;
         self.cleared = true;
@@ -2042,13 +2120,14 @@ pub fn build_search<M: SearchStack>(
         .iter()
         .map(|s| s.field.key.to_string())
         .collect();
-    let graph = GraphBuilder::new()
-        .add("search", DecoderComponent::new(SearchDecoder::new(stack)))
-        .input("search")
-        .output("search.requests")
-        .status_from("search")
-        .catalog(&Catalog::of(cfg)?)
-        .build()?;
+    let graph = {
+        let built = GraphBuilder::new()
+            .add("search", DecoderComponent::new(SearchDecoder::new(stack)))
+            .input("search")
+            .output("search.requests");
+        let built = if M::SIGN.is_some() { built.output("search.signs") } else { built };
+        built.status_from("search").catalog(&Catalog::of(cfg)?).build()?
+    };
     let mut g = StackGraph::of(crate::typed::shape(M::ID), graph)
         .min_rate(min_rate_hz, min_rate_message)
         .command("clear", sdrkit_graph::CommandTarget::every("clear"))
@@ -2067,6 +2146,87 @@ pub fn build_search<M: SearchStack>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A search stack that signs every capture once, to see that a sign leaves the decoder on its own output as an event of
+    /// the sign kind.
+    struct Signing {
+        signed: bool,
+    }
+
+    impl SearchStack for Signing {
+        type Found = ();
+        type Tables = crate::lte::LteTables;
+        type Setting = crate::lte::LteSetting;
+        const NAME: &'static str = "cell.signing_test";
+        const PREFIX: &'static str = "signing: ";
+        const ID: &'static str = "cell";
+        const EVENT_KIND: &'static str = "cell.lte_cell";
+        const RECENT_S: f64 = 10.0;
+        const CELLS: &'static TableDef = crate::typed::CELL_CELLS.def();
+        const EVENT: &'static EventKind<FoundCellEvent<'static>> = &crate::typed::CELL_LTE_CELL;
+        const SIGN_KIND: &'static str = "cell.lte_sign";
+        const SIGN: Option<&'static EventKind<CellSignEvent<'static>>> = Some(&crate::typed::CELL_LTE_SIGN);
+        fn tables(&self) -> Self::Tables {
+            crate::lte::LteTables::default()
+        }
+        fn apply(&mut self, _s: Self::Setting, id: SettingId, _v: &Value) -> Result<(), SettingError> {
+            Err(SettingError::NoSuchId { id })
+        }
+        fn values(&self) -> Values {
+            Values::defaults(&Self::Setting::schema())
+        }
+        fn capture_s(&self) -> f64 {
+            0.001
+        }
+        fn search(&mut self, _cap: &Capture) {}
+        fn merge(&mut self, _t: &mut Self::Tables, cap: &Capture, _f: (), log: &mut Log<Self>) {
+            if !self.signed {
+                self.signed = true;
+                log.sign(
+                    cap.end_time,
+                    "455@9400".into(),
+                    CellSigns::INCOMPLETE_SIB,
+                    "SIB1 schedules 1 system information message".into(),
+                );
+            }
+        }
+        fn publish(&self, _t: &Self::Tables, _now: f64, _p: &mut Published) -> Headline {
+            Headline::default()
+        }
+        fn remove(_t: &mut Self::Tables, _row: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_sign_leaves_the_search_decoder_as_an_event_of_its_kind() {
+        let mut d = SearchDecoder::new(Signing { signed: false });
+        let formats = d.configure(&Format::new(Kind::Iq, 1e6)).expect("configure");
+        assert_eq!(formats.len(), 3, "the cells, the requests and the signs");
+        let mut out = Outbox::new(&[
+            Kind::typed::<CellEvent<Signing>>(),
+            Kind::typed::<HostRequest>(),
+            Kind::typed::<SignEvent<Signing>>(),
+        ]);
+        let x = vec![Complex32::default(); 1000];
+        d.process(&x, 0, &mut out);
+        let items = out.items::<SignEvent<Signing>>(2);
+        assert_eq!(items.len(), 1);
+        let sign = items[0].clone();
+        assert_eq!(sign.value.source, "455@9400");
+        assert_eq!(sign.value.signs, CellSigns::INCOMPLETE_SIB);
+        let def = <SignEvent<Signing> as Item>::event_def().expect("a sign has an event kind");
+        assert_eq!(def.kind, "cell.lte_sign");
+        let mut ev = def.event(sign.time, 0.0);
+        sign.value.write_fields(&mut ev.fields);
+        let got = crate::typed::CELL_LTE_SIGN
+            .read::<crate::typed::CellSignEvent>(&ev)
+            .expect("the fields of the sign");
+        assert_eq!(got.source, "455@9400");
+        assert_eq!(got.signs, CellSigns::INCOMPLETE_SIB);
+        assert_eq!(got.text, "SIB1 schedules 1 system information message");
+        assert_eq!(got.urgency, Urgency::Notice);
+    }
 
     #[test]
     fn the_step_of_a_pass_grows_whatever_order_the_radio_takes() {
